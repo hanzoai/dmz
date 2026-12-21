@@ -7,7 +7,7 @@ FROM golang:1.27.1 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=2026.12.3
+ARG VERSION=2026.12.4
 ARG BUILD_TIME=unknown
 
 ENV GO111MODULE=on \
@@ -38,8 +38,7 @@ COPY --from=builder --chown=65532:65532 /out/dmz /usr/local/bin/dmz
 
 USER 65532:65532
 
-ENV NO_AUTOUPDATE=true \
-    DMZ_ZT_ONLY=true
+ENV NO_AUTOUPDATE=true
 
 ENTRYPOINT ["/usr/local/bin/dmz"]
 CMD ["version"]

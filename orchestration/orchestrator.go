@@ -189,11 +189,6 @@ func (o *Orchestrator) updateIngress(ingressRules ingress.Ingress, warpRouting i
 	ingressRules.InternalRules = o.internalRules
 	// Path normalization is a process-local CLI setting and must survive remote updates.
 	ingressRules.DisablePathNormalization = o.config.DisablePathNormalization
-	// ZTOnly is a process-local fail-closed security lockdown and must survive remote updates.
-	ingressRules.ZTOnly = o.config.ZTOnly
-	if o.config.ZTOnly {
-		ingress.SetZTOnly(true)
-	}
 
 	// Check if ingress rules are empty, and add the default route if so.
 	if ingressRules.IsEmpty() {

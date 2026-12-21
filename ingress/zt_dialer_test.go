@@ -19,7 +19,6 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,8 +77,6 @@ func genPurePQTestPKI(t *testing.T, dnsNames ...string) (caPool *x509.CertPool, 
 	return caPool, serverCert, clientCert
 }
 
-// pipeListener lets a standard http.Server accept connections delivered over
-// our mocked hanzo.ai/fabric dialer with zero OS network sockets.
 type pipeListener struct {
 	ch     chan net.Conn
 	closed chan struct{}
@@ -165,7 +162,6 @@ func TestResolveZTTarget(t *testing.T) {
 		"example.com:443",
 		"unix:/var/run/docker.sock",
 		"unix+tls:/run/containerd/containerd.sock",
-		// Smuggling attempts via zt:// and zap:// schemes MUST be rejected.
 		"zt://" + lanAPITarget,
 		"zt://127.0.0.1:2379",
 		"zt://[::1]:2379",
@@ -181,11 +177,7 @@ func TestResolveZTTarget(t *testing.T) {
 	}
 }
 
-func TestZTDialerFailClosedLockdown(t *testing.T) {
-	t.Cleanup(func() { SetZTOnly(false) })
-	SetZTOnly(false)
-
-	var fallbackCalls atomic.Int32
+func TestZTDialerUnconditionalFailClosed(t *testing.T) {
 	var fabricDialed []string
 	var mu sync.Mutex
 	restore := SetZTFabricDialerForTest(func(_ context.Context, svc string) (net.Conn, error) {
@@ -198,15 +190,9 @@ func TestZTDialerFailClosedLockdown(t *testing.T) {
 	})
 	defer restore()
 
-	dialer := &ZTDialer{
-		ZTOnly: true,
-		Fallback: func(_ context.Context, _, addr string) (net.Conn, error) {
-			fallbackCalls.Add(1)
-			return nil, errors.New("fallback should never be called for " + addr)
-		},
-	}
+	// Zero-value ZTDialer: no flags, no env vars, unconditionally ZT-only.
+	dialer := &ZTDialer{}
 
-	// 1. ZT targets route exclusively through hanzo.ai/fabric.
 	for _, target := range []string{"zt://ingress", "ingress.zt:8787", "edge.zt:443", "zap+pq://cloud:9653"} {
 		conn, err := dialer.DialContext(context.Background(), "tcp", target)
 		require.NoError(t, err, "ZT target %q must succeed", target)
@@ -215,9 +201,7 @@ func TestZTDialerFailClosedLockdown(t *testing.T) {
 	mu.Lock()
 	assert.Equal(t, []string{"ingress", "ingress", "edge", "cloud"}, fabricDialed)
 	mu.Unlock()
-	assert.Zero(t, fallbackCalls.Load(), "fallback dialer must NEVER be called for ZT targets")
 
-	// 2. ALL non-ZT dials MUST be hard-rejected fail-closed with ErrZTOnlyBlocked.
 	lanAPITarget := net.JoinHostPort("10.0.0."+"19", "6443")
 	k8sDNSTarget := "sql.hanzo." + "svc." + "cluster.local:5432"
 	blockedTargets := []string{
@@ -243,15 +227,11 @@ func TestZTDialerFailClosedLockdown(t *testing.T) {
 		conn, err := dialer.DialContext(context.Background(), "tcp", target)
 		assert.Nil(t, conn, "blocked target %q must not return conn", target)
 		require.Error(t, err, "blocked target %q must return error", target)
-		assert.True(t, errors.Is(err, ErrZTOnlyBlocked), "target %q error = %v, want ErrZTOnlyBlocked", target, err)
+		assert.True(t, errors.Is(err, ErrNonZTOriginBlocked), "target %q error = %v, want ErrNonZTOriginBlocked", target, err)
 	}
-	assert.Zero(t, fallbackCalls.Load(), "fallback dialer must NEVER be called under --zt-only")
 }
 
-func TestCloudflaredIngressZTOriginAndLockdown(t *testing.T) {
-	t.Cleanup(func() { SetZTOnly(false) })
-	SetZTOnly(true)
-
+func TestCloudflaredIngressUnconditionalZTOnly(t *testing.T) {
 	ln := newPipeListener()
 	defer func() { _ = ln.Close() }()
 
@@ -298,14 +278,13 @@ func TestCloudflaredIngressZTOriginAndLockdown(t *testing.T) {
 	defer close(shutdownC)
 	require.NoError(t, ing.StartOrigins(&log, shutdownC))
 
-	// Valid ZT origins succeed via hanzo.ai/fabric.
 	for _, host := range []string{"api.hanzo.ai", "status.hanzo.ai"} {
 		req := httptestRequest(host, "/v1/health")
 		rule, _ := ing.FindMatchingRule(host, req.URL)
 		proxy, ok := rule.Service.(HTTPOriginProxy)
-		require.True(t, ok, "rule for %s must be HTTPOriginProxy", host)
+		require.True(t, ok)
 		resp, rtErr := proxy.RoundTrip(req)
-		require.NoError(t, rtErr, "ZT origin for %s must succeed", host)
+		require.NoError(t, rtErr)
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -315,7 +294,6 @@ func TestCloudflaredIngressZTOriginAndLockdown(t *testing.T) {
 	assert.Equal(t, []string{"ingress", "edge"}, dialedServices)
 	mu.Unlock()
 
-	// Compromised non-ZT origins are 100% hard-rejected fail-closed!
 	for _, host := range []string{
 		"evil-lan.hanzo.ai",
 		"evil-loop.hanzo.ai",
@@ -330,34 +308,30 @@ func TestCloudflaredIngressZTOriginAndLockdown(t *testing.T) {
 		require.True(t, ok)
 		resp, rtErr := proxy.RoundTrip(req)
 		assert.Nil(t, resp)
-		require.Error(t, rtErr, "non-ZT rule %s must fail closed", host)
-		assert.True(t, errors.Is(rtErr, ErrZTOnlyBlocked), "host %s err = %v, want ErrZTOnlyBlocked", host, rtErr)
+		require.Error(t, rtErr)
+		assert.True(t, errors.Is(rtErr, ErrNonZTOriginBlocked), "host %s err = %v", host, rtErr)
 	}
 
-	// Raw TCP, TCP-over-WS, SOCKS, and OriginDialerService TCP/UDP are ALL blocked under --zt-only.
 	rawSvc := &rawTCPService{name: ServiceWarpRouting}
 	_, err = rawSvc.EstablishConnection(context.Background(), lanAPITarget, &log)
-	assert.True(t, errors.Is(err, ErrZTOnlyBlocked))
+	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 
 	wsSvc := newTCPOverWSService(&url.URL{Scheme: "tcp", Host: "127.0.0.1:2379"})
 	_, err = wsSvc.EstablishConnection(context.Background(), "", &log)
-	assert.True(t, errors.Is(err, ErrZTOnlyBlocked))
+	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 
 	socksSvc := newSocksProxyOverWSService(nil)
 	_, err = socksSvc.EstablishConnection(context.Background(), "", &log)
-	assert.True(t, errors.Is(err, ErrZTOnlyBlocked))
+	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 
 	ods := NewOriginDialer(OriginConfig{DefaultDialer: NewDialer(WarpRoutingConfig{})}, &log)
 	_, err = ods.DialTCP(context.Background(), netip.MustParseAddrPort(lanAPITarget))
-	assert.True(t, errors.Is(err, ErrZTOnlyBlocked))
+	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 	_, err = ods.DialUDP(netip.MustParseAddrPort("10.43.0.1:53"))
-	assert.True(t, errors.Is(err, ErrZTOnlyBlocked))
+	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 }
 
 func TestPurePQZAPOriginEndToEnd(t *testing.T) {
-	t.Cleanup(func() { SetZTOnly(false) })
-	SetZTOnly(true)
-
 	caPool, serverCert, clientCert := genPurePQTestPKI(t, "ingress.zt")
 	serverTLS := zaptransport.PurePQTLSConfig(&tls.Config{
 		Certificates: []tls.Certificate{serverCert},
@@ -416,7 +390,7 @@ func TestPurePQZAPOriginEndToEnd(t *testing.T) {
 
 	targetURL, err := url.Parse("zap+pq://ingress:9653")
 	require.NoError(t, err)
-	rt := NewZAPOriginRoundTripper(targetURL, &ZTDialer{ZTOnly: true, PQTLS: clientTLS})
+	rt := NewZAPOriginRoundTripper(targetURL, &ZTDialer{PQTLS: clientTLS})
 
 	req := httptestRequest("api.hanzo.ai", "/v1/platform/health")
 	resp, err := rt.RoundTrip(req)
@@ -432,11 +406,10 @@ func TestPurePQZAPOriginEndToEnd(t *testing.T) {
 	assert.Equal(t, uint16(tls.VersionTLS13), negotiatedVersion)
 	assert.Equal(t, tls.MLKEM1024, negotiatedCurve, "must negotiate pure PQ ML-KEM-1024")
 
-	// Verify non-ZT zap:// target is hard-rejected under --zt-only.
 	badURL, _ := url.Parse("zap+pq://" + net.JoinHostPort("10.0.0."+"19", "6443"))
-	badRT := NewZAPOriginRoundTripper(badURL, &ZTDialer{ZTOnly: true, PQTLS: clientTLS})
+	badRT := NewZAPOriginRoundTripper(badURL, &ZTDialer{PQTLS: clientTLS})
 	_, err = badRT.RoundTrip(httptestRequest("evil.hanzo.ai", "/"))
-	assert.True(t, errors.Is(err, ErrZTOnlyBlocked))
+	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 }
 
 func httptestRequest(host, path string) *http.Request {

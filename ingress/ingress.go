@@ -196,8 +196,6 @@ type Ingress struct {
 	// DisablePathNormalization is a process-local override applied by the orchestrator.
 	// Enabling it restores the Access bypass described by VULN-141859.
 	DisablePathNormalization bool `json:"-" yaml:"-"`
-	// ZTOnly enforces fail-closed Hanzo Zero Trust origin dialing across all rules.
-	ZTOnly bool `json:"-" yaml:"-"`
 }
 
 // ParseIngress parses ingress rules, but does not send HTTP requests to the origins.

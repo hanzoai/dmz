@@ -27,12 +27,8 @@ type HTTPLocalProxy interface {
 	http.Handler
 }
 
-func (o *unixSocketPath) RoundTrip(req *http.Request) (*http.Response, error) {
-	if IsZTOnly() {
-		return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrZTOnlyBlocked, o.path)
-	}
-	req.URL.Scheme = o.scheme
-	return o.transport.RoundTrip(req)
+func (o *unixSocketPath) RoundTrip(_ *http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrNonZTOriginBlocked, o.path)
 }
 
 func (o *httpService) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -105,10 +101,7 @@ func (o *statusCode) RoundTrip(_ *http.Request) (*http.Response, error) {
 }
 
 func (o *rawTCPService) EstablishConnection(ctx context.Context, dest string, logger *zerolog.Logger) (OriginConnection, error) {
-	ztDialer := &ZTDialer{
-		Fallback: o.dialer.DialContext,
-		Timeout:  o.dialer.Timeout,
-	}
+	ztDialer := &ZTDialer{Timeout: o.dialer.Timeout}
 	conn, err := ztDialer.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		return nil, err
@@ -128,10 +121,7 @@ func (o *tcpOverWSService) EstablishConnection(ctx context.Context, dest string,
 		dest = o.dest
 	}
 
-	ztDialer := &ZTDialer{
-		Fallback: o.dialer.DialContext,
-		Timeout:  o.dialer.Timeout,
-	}
+	ztDialer := &ZTDialer{Timeout: o.dialer.Timeout}
 	conn, err := ztDialer.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		return nil, err
@@ -144,8 +134,5 @@ func (o *tcpOverWSService) EstablishConnection(ctx context.Context, dest string,
 }
 
 func (o *socksProxyOverWSService) EstablishConnection(_ context.Context, _ string, _ *zerolog.Logger) (OriginConnection, error) {
-	if IsZTOnly() {
-		return nil, fmt.Errorf("%w: socks-proxy origin blocked", ErrZTOnlyBlocked)
-	}
-	return o.conn, nil
+	return nil, fmt.Errorf("%w: socks-proxy origin blocked", ErrNonZTOriginBlocked)
 }

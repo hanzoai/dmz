@@ -378,33 +378,14 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 		}
 	}
 
-	dialer := &net.Dialer{
-		Timeout:   cfg.ConnectTimeout.Duration,
-		KeepAlive: cfg.TCPKeepAlive.Duration,
-	}
-	if cfg.NoHappyEyeballs {
-		dialer.FallbackDelay = -1 // As of Golang 1.12, a negative delay disables "happy eyeballs"
-	}
-
-	// DialContext depends on which kind of origin is being used.
-	dialContext := dialer.DialContext
+	// Unconditionally route origin dials through hanzo.ai/fabric (zero raw TCP/unix fallback).
 	switch service := service.(type) {
-
-	// If this origin is a unix socket, enforce network type "unix" (blocked under --zt-only).
 	case *unixSocketPath:
-		httpTransport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if IsZTOnly() {
-				return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrZTOnlyBlocked, service.path)
-			}
-			return dialContext(ctx, "unix", service.path)
+		httpTransport.DialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrNonZTOriginBlocked, service.path)
 		}
-
-	// Otherwise, route *.zt / zt:// through hanzo.ai/fabric and enforce --zt-only fail-closed.
 	default:
-		ztDialer := &ZTDialer{
-			Fallback: dialContext,
-			Timeout:  cfg.ConnectTimeout.Duration,
-		}
+		ztDialer := &ZTDialer{Timeout: cfg.ConnectTimeout.Duration}
 		httpTransport.DialContext = ztDialer.DialContext
 	}
 

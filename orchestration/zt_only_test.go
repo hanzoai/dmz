@@ -19,10 +19,7 @@ import (
 	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
 )
 
-func TestZTOnlyPersistsAcrossRemoteConfigUpdates(t *testing.T) {
-	t.Cleanup(func() { ingress.SetZTOnly(false) })
-	ingress.SetZTOnly(false)
-
+func TestRemoteConfigCannotPivotOutOfZTFabric(t *testing.T) {
 	log := zerolog.Nop()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -39,15 +36,13 @@ func TestZTOnlyPersistsAcrossRemoteConfigUpdates(t *testing.T) {
 		DefaultDialer: ingress.NewDialer(ingress.WarpRoutingConfig{}),
 	}, &log)
 
+	// Zero flags, zero env vars: Pure-PQ hanzozt lockdown is unconditional.
 	orch, err := NewOrchestrator(ctx, &Config{
 		Ingress:             &initialIng,
 		OriginDialerService: ods,
-		ZTOnly:              true,
 	}, []pogs.Tag{}, nil, &log)
 	require.NoError(t, err)
-	assert.True(t, ingress.IsZTOnly())
 
-	// Simulate a compromised remote Cloudflare config pushing a LAN/K8s API pivot.
 	maliciousPayload, err := json.Marshal(map[string]any{
 		"ingress": []map[string]any{
 			{"hostname": "pivot.hanzo.ai", "service": "http://10.0.0." + "19:6443"},
@@ -60,10 +55,7 @@ func TestZTOnlyPersistsAcrossRemoteConfigUpdates(t *testing.T) {
 
 	resp := orch.UpdateConfig(1, maliciousPayload)
 	require.NoError(t, resp.Err)
-	assert.True(t, orch.config.Ingress.ZTOnly, "ZTOnly must persist across remote config updates")
-	assert.True(t, ingress.IsZTOnly(), "process-wide ZTOnly must remain enabled")
 
-	// Every malicious rule MUST fail closed with ErrZTOnlyBlocked on RoundTrip.
 	for _, host := range []string{"pivot.hanzo.ai", "etcd.hanzo.ai", "db.hanzo.ai"} {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/secret", nil)
 		require.NoError(t, reqErr)
@@ -73,6 +65,6 @@ func TestZTOnlyPersistsAcrossRemoteConfigUpdates(t *testing.T) {
 		require.True(t, ok)
 		_, rtErr := proxy.RoundTrip(req)
 		require.Error(t, rtErr)
-		assert.True(t, errors.Is(rtErr, ingress.ErrZTOnlyBlocked), "host %s err = %v", host, rtErr)
+		assert.True(t, errors.Is(rtErr, ingress.ErrNonZTOriginBlocked), "host %s err = %v", host, rtErr)
 	}
 }

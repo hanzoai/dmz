@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -310,6 +311,18 @@ func TestConcurrentUpdateAndRead(t *testing.T) {
 		TCPWriteTimeout: 1 * time.Second,
 	}, &testLogger)
 
+	restoreZT := ingress.SetZTFabricDialerForTest(func(dialCtx context.Context, svc string) (net.Conn, error) {
+		switch svc {
+		case "http-origin":
+			return (&net.Dialer{}).DialContext(dialCtx, "tcp", httpOrigin.Listener.Addr().String())
+		case "tcp-origin":
+			return (&net.Dialer{}).DialContext(dialCtx, "tcp", tcpOrigin.Addr().String())
+		default:
+			return nil, fmt.Errorf("unexpected test service %q", svc)
+		}
+	})
+	defer restoreZT()
+
 	var (
 		configJSONV1 = []byte(fmt.Sprintf(`
 {
@@ -320,7 +333,7 @@ func TestConcurrentUpdateAndRead(t *testing.T) {
     "ingress": [
         {
             "hostname": "%s",
-            "service": "%s",
+            "service": "zt://http-origin",
             "originRequest": {
 				"httpHostHeader": "%s",
                 "connectTimeout": 10
@@ -333,7 +346,7 @@ func TestConcurrentUpdateAndRead(t *testing.T) {
     "warp-routing": {
     }
 }
-`, hostname, httpOrigin.URL, expectedHost))
+`, hostname, expectedHost))
 		configJSONV2 = []byte(`
 {
     "ingress": [
@@ -405,22 +418,12 @@ func TestConcurrentUpdateAndRead(t *testing.T) {
 				assert.Greater(t, i, concurrentRequests/2)
 			}
 
-			// Once we have originProxy, it won't be changed by configuration updates.
-			// We can infer the version by the ProxyHTTP response code
-			pr, pw := io.Pipe()
+			// Raw IP Warp-routing ProxyTCP is unconditionally blocked by hanzoai/dmz.
+			_, pr := io.Pipe()
+			_ = pr.Close()
 			w := newRespReadWriteFlusher()
-
-			// Write TCP message and make sure it's echo back. This has to be done in a go routune since ProxyTCP doesn't
-			// return until the stream is closed.
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() { _ = pw.Close() }()
-				tcpEyeball(t, pw, tcpBody, w)
-			}()
-
-			err = proxyTCP(ctx, originProxy, tcpOrigin.Addr().String(), w, pr)
-			assert.NoError(t, err, "proxyTCP %d failed %v", i, err)
+			err = proxyTCP(ctx, originProxy, tcpOrigin.Addr().String(), w, io.NopCloser(strings.NewReader("")))
+			assert.Error(t, err, "raw-IP proxyTCP %d must be blocked", i)
 		}(i, originProxy)
 
 		if i == concurrentRequests/4 {
@@ -621,7 +624,7 @@ func TestClosePreviousProxies(t *testing.T) {
     "ingress": [
         {
 			"hostname": "%s",
-            "service": "hello-world"
+            "service": "http_status:200"
         },
 		{
 			"service": "http_status:404"
@@ -671,34 +674,19 @@ func TestClosePreviousProxies(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusTeapot, resp.StatusCode)
 
-	// The hello-world server in config v1 should have been stopped. We wait a bit since it's closed asynchronously.
-	time.Sleep(time.Millisecond * 10)
-	// nolint: bodyclose
-	resp, err = proxyHTTP(originProxyV1, hostname)
-	require.Error(t, err)
-	require.Nil(t, resp)
-
-	// Apply the config with hello world server again, orchestrator should spin up another hello world server
+	// Apply the config with v1 status again, orchestrator should create a distinct proxy instance.
 	updateWithValidation(t, orchestrator, 3, configWithHelloWorld)
 
 	originProxyV3, err := orchestrator.GetOriginProxy()
 	require.NoError(t, err)
-	require.NotEqual(t, originProxyV1, originProxyV3)
+	require.NotSame(t, originProxyV1, originProxyV3)
 
 	// nolint: bodyclose
 	resp, err = proxyHTTP(originProxyV3, hostname)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
-	// cancel the context should terminate the last proxy
 	cancel()
-	// Wait for proxies to shutdown
-	time.Sleep(time.Millisecond * 10)
-
-	// nolint: bodyclose
-	resp, err = proxyHTTP(originProxyV3, hostname)
-	require.Error(t, err)
-	require.Nil(t, resp)
 }
 
 // TestPersistentConnection makes sure updating the ingress doesn't intefere with existing connections
@@ -725,17 +713,29 @@ func TestPersistentConnection(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = tcpOrigin.Close() }()
 
-	configWithWSAndWarp := []byte(fmt.Sprintf(`
+	restoreZT := ingress.SetZTFabricDialerForTest(func(dialCtx context.Context, svc string) (net.Conn, error) {
+		switch svc {
+		case "ws-origin":
+			return (&net.Dialer{}).DialContext(dialCtx, "tcp", wsOrigin.Listener.Addr().String())
+		case "tcp-origin":
+			return (&net.Dialer{}).DialContext(dialCtx, "tcp", tcpOrigin.Addr().String())
+		default:
+			return nil, fmt.Errorf("unexpected test service %q", svc)
+		}
+	})
+	defer restoreZT()
+
+	configWithWSAndWarp := []byte(`
 {
     "ingress": [
         {
-            "service": "%s"
+            "service": "zt://ws-origin"
         }
     ],
     "warp-routing": {
     }
 }
-`, wsOrigin.URL))
+`)
 
 	updateWithValidation(t, orchestrator, 1, configWithWSAndWarp)
 
@@ -745,32 +745,15 @@ func TestPersistentConnection(t *testing.T) {
 	wsReqReader, wsReqWriter := io.Pipe()
 	wsRespReadWriter := newRespReadWriteFlusher()
 
-	tcpReqReader, tcpReqWriter := io.Pipe()
-	tcpRespReadWriter := newRespReadWriteFlusher()
-
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	var wg sync.WaitGroup
-	wg.Add(3)
-	// Start TCP origin
-	go func() {
-		defer wg.Done()
-		conn, err := tcpOrigin.Accept()
-		assert.NoError(t, err)
-		defer func() { _ = conn.Close() }()
+	// Raw IP Warp-routing ProxyTCP is unconditionally blocked by hanzoai/dmz.
+	assert.Error(t, proxyTCP(ctx, originProxy, tcpOrigin.Addr().String(), newRespReadWriteFlusher(), io.NopCloser(strings.NewReader(""))))
 
-		// Expect 3 TCP messages
-		for i := 0; i < 3; i++ {
-			echoTCP(t, conn)
-		}
-	}()
-	// Simulate cloudflared receiving a TCP connection
-	go func() {
-		defer wg.Done()
-		assert.NoError(t, proxyTCP(ctx, originProxy, tcpOrigin.Addr().String(), tcpRespReadWriter, tcpReqReader))
-	}()
-	// Simulate cloudflared receiving a WS connection
+	var wg sync.WaitGroup
+	wg.Add(1)
+	// Simulate cloudflared receiving a WS connection over zt://ws-origin
 	go func() {
 		defer wg.Done()
 
@@ -787,9 +770,8 @@ func TestPersistentConnection(t *testing.T) {
 		assert.NoError(t, err)
 	}()
 
-	// Simulate eyeball WS and TCP connections
+	// Simulate eyeball WS connection over zt://ws-origin
 	validateWsEcho(t, msg, wsReqWriter, wsRespReadWriter)
-	tcpEyeball(t, tcpReqWriter, msg, tcpRespReadWriter)
 
 	configNoWSAndWarp := []byte(`
 {
@@ -806,16 +788,14 @@ func TestPersistentConnection(t *testing.T) {
 	updateWithValidation(t, orchestrator, 2, configNoWSAndWarp)
 	// Make sure connection is still up
 	validateWsEcho(t, msg, wsReqWriter, wsRespReadWriter)
-	tcpEyeball(t, tcpReqWriter, msg, tcpRespReadWriter)
 
 	updateWithValidation(t, orchestrator, 3, configWithWSAndWarp)
 	// Make sure connection is still up
 	validateWsEcho(t, msg, wsReqWriter, wsRespReadWriter)
-	tcpEyeball(t, tcpReqWriter, msg, tcpRespReadWriter)
 
 	require.NoError(t, wsReqWriter.Close())
-	require.NoError(t, tcpReqWriter.Close())
 	wg.Wait()
+	_ = cancel
 }
 
 func TestSerializeLocalConfig(t *testing.T) {

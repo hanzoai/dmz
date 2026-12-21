@@ -93,33 +93,13 @@ func (d *OriginDialerService) DialTCP(ctx context.Context, addr netip.AddrPort) 
 	}, nil
 }
 
-func (d *OriginDialerService) dialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
-	if IsZTOnly() {
-		return nil, fmt.Errorf("%w: raw tcp dial to %s blocked", ErrZTOnlyBlocked, addr)
-	}
-	// Check to see if any reserved services are available for this addr and call their dialer instead.
-	if dialer, ok := d.reservedTCPServices[addr]; ok {
-		return dialer.DialTCP(ctx, addr)
-	}
-	d.defaultDialerM.RLock()
-	dialer := d.defaultDialer
-	d.defaultDialerM.RUnlock()
-	return dialer.DialTCP(ctx, addr)
+func (d *OriginDialerService) dialTCP(_ context.Context, addr netip.AddrPort) (net.Conn, error) {
+	return nil, fmt.Errorf("%w: raw tcp dial to %s blocked", ErrNonZTOriginBlocked, addr)
 }
 
-// DialUDP will perform a dial UDP to the requested addr.
+// DialUDP unconditionally rejects raw IP UDP dials.
 func (d *OriginDialerService) DialUDP(addr netip.AddrPort) (net.Conn, error) {
-	if IsZTOnly() {
-		return nil, fmt.Errorf("%w: raw udp dial to %s blocked", ErrZTOnlyBlocked, addr)
-	}
-	// Check to see if any reserved services are available for this addr and call their dialer instead.
-	if dialer, ok := d.reservedUDPServices[addr]; ok {
-		return dialer.DialUDP(addr)
-	}
-	d.defaultDialerM.RLock()
-	dialer := d.defaultDialer
-	d.defaultDialerM.RUnlock()
-	return dialer.DialUDP(addr)
+	return nil, fmt.Errorf("%w: raw udp dial to %s blocked", ErrNonZTOriginBlocked, addr)
 }
 
 type Dialer struct {
@@ -135,29 +115,12 @@ func NewDialer(config WarpRoutingConfig) *Dialer {
 	}
 }
 
-func (d *Dialer) DialTCP(ctx context.Context, dest netip.AddrPort) (net.Conn, error) {
-	if IsZTOnly() {
-		return nil, fmt.Errorf("%w: raw tcp dial to %s blocked", ErrZTOnlyBlocked, dest)
-	}
-	conn, err := d.Dialer.DialContext(ctx, "tcp", dest.String())
-	if err != nil {
-		return nil, fmt.Errorf("unable to dial tcp to origin %s: %w", dest, err)
-	}
-
-	return conn, nil
+func (d *Dialer) DialTCP(_ context.Context, dest netip.AddrPort) (net.Conn, error) {
+	return nil, fmt.Errorf("%w: raw tcp dial to %s blocked", ErrNonZTOriginBlocked, dest)
 }
 
 func (d *Dialer) DialUDP(dest netip.AddrPort) (net.Conn, error) {
-	if IsZTOnly() {
-		return nil, fmt.Errorf("%w: raw udp dial to %s blocked", ErrZTOnlyBlocked, dest)
-	}
-	conn, err := d.Dialer.Dial("udp", dest.String())
-	if err != nil {
-		return nil, fmt.Errorf("unable to dial udp to origin %s: %w", dest, err)
-	}
-	return &writeDeadlineConn{
-		Conn: conn,
-	}, nil
+	return nil, fmt.Errorf("%w: raw udp dial to %s blocked", ErrNonZTOriginBlocked, dest)
 }
 
 // writeDeadlineConn is a wrapper around a net.Conn that sets a write deadline of 200ms.

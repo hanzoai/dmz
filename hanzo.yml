@@ -1,5 +1,5 @@
 # Canonical CI config for hanzoai/dmz.
-version: 2026.12.3
+version: 2026.12.4
 images:
   - name: dmz
     context: .
@@ -13,4 +13,4 @@ test:
   - name: go-vet
     run: go vet ./ingress/... ./drivers/... ./validation/... ./orchestration/... ./cmd/dmz/...
   - name: go-race
-    run: go test -race -count=1 ./drivers/... ./validation/... ./orchestration/... ./ingress/middleware/... ./ingress/origins/... && go test -race -count=1 -run "TestResolveZTTarget|TestZTDialerFailClosedLockdown|TestCloudflaredIngressZTOriginAndLockdown|TestPurePQZAPOriginEndToEnd" ./ingress
+    run: go test -race -count=1 ./drivers/... ./validation/... ./orchestration/... ./ingress/middleware/... ./ingress/origins/... && go test -race -count=1 -run "TestResolveZTTarget|TestZTDialerUnconditionalFailClosed|TestCloudflaredIngressUnconditionalZTOnly|TestPurePQZAPOriginEndToEnd" ./ingress

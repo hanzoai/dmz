@@ -56,10 +56,9 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		return nil, err
 	}
 	dialTarget := z.targetURL.String()
-	if z.dialer.effectiveZTOnly() {
-		if _, ok := ResolveZTTarget(dialTarget); !ok {
-			return nil, fmt.Errorf("%w: zap origin %q rejected", ErrZTOnlyBlocked, dialTarget)
-		}
+	svc, ok := ResolveZTTarget(dialTarget)
+	if !ok {
+		return nil, fmt.Errorf("%w: zap origin %q rejected", ErrNonZTOriginBlocked, dialTarget)
 	}
 
 	freq := fasthttp.AcquireRequest()
@@ -72,13 +71,9 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		return nil, fmt.Errorf("dmz/zap: marshal request: %w", err)
 	}
 
-	addr := z.targetURL.Host
-	if svc, ok := ResolveZTTarget(dialTarget); ok {
-		if port := z.targetURL.Port(); port != "" {
-			addr = net.JoinHostPort(svc+".zt", port)
-		} else {
-			addr = svc + ".zt"
-		}
+	addr := svc + ".zt"
+	if port := z.targetURL.Port(); port != "" {
+		addr = net.JoinHostPort(addr, port)
 	}
 	conn, err := z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
 	if err != nil {

@@ -63,7 +63,6 @@ var (
 		flags.EdgeIpVersion,
 		flags.EdgeBindAddress,
 		flags.MaxActiveFlows,
-		flags.ZTOnly,
 	}
 )
 
@@ -150,18 +149,11 @@ func prepareTunnelConfig(
 	}
 	tags = append(tags, pogs.Tag{Name: "ID", Value: clientConfig.ConnectorID.String()})
 
-	ztOnly := c.Bool(flags.ZTOnly) || ingress.ZTOnlyFromEnv() || ingress.IsZTOnly()
-	if ztOnly {
-		ingress.SetZTOnly(true)
-		log.Info().Msg("DMZ fail-closed ZT-only mode enabled: non-ZT origin dials will be hard-rejected")
-	}
-
 	cfg := config.GetConfiguration()
 	ingressRules, err := ingress.ParseIngressFromConfigAndCLI(cfg, c, log)
 	if err != nil {
 		return nil, nil, err
 	}
-	ingressRules.ZTOnly = ztOnly
 
 	protocolSelector, err := connection.NewProtocolSelector(transportProtocol, log)
 	if err != nil {
@@ -294,7 +286,6 @@ func prepareTunnelConfig(
 		WarpRouting:              warpRoutingConfig,
 		OriginDialerService:      originDialerService,
 		DisablePathNormalization: c.Bool(flags.DisablePathNormalization),
-		ZTOnly:                   ztOnly,
 		ConfigurationFlags:       parseConfigFlags(c),
 	}
 	return tunnelConfig, orchestratorConfig, nil

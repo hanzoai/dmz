@@ -11,50 +11,25 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	hzfabric "hanzo.ai/fabric"
 	zaptransport "zap-proto.io/go/transport"
 )
 
-const (
-	// ZTOnlyEnvVar enables fail-closed ZT-only origin dialing via environment.
-	ZTOnlyEnvVar = "DMZ_ZT_ONLY"
-	// TunnelZTOnlyEnvVar is the cloudflared-compatible alias for ZTOnlyEnvVar.
-	TunnelZTOnlyEnvVar = "TUNNEL_ZT_ONLY"
+const defaultZTDialTimeout = 15 * time.Second
 
-	defaultZTDialTimeout = 15 * time.Second
-)
-
-// ErrZTOnlyBlocked is returned fail-closed when --zt-only mode rejects a non-ZT dial.
-var ErrZTOnlyBlocked = errors.New("dmz: non-zt origin dial blocked by --zt-only fail-closed policy")
+// ErrNonZTOriginBlocked is returned unconditionally whenever an origin dial
+// targets anything outside the Hanzo Zero Trust fabric (raw IPv4/IPv6, RFC1918
+// LAN, loopback, K8s CIDRs, non-.zt DNS, unix sockets, SOCKS, or Warp routing).
+var ErrNonZTOriginBlocked = errors.New("dmz: non-zt origin dial blocked; hanzoai/dmz dials hanzozt (zt://, zap*://, *.zt) exclusively")
 
 var (
-	ztOnlyMode atomic.Bool
 	ztDialMu   sync.RWMutex
 	ztDialFunc = hzfabric.DialContext
 )
-
-// SetZTOnly sets the process-wide fail-closed ZT-only enforcement flag.
-func SetZTOnly(enabled bool) { ztOnlyMode.Store(enabled) }
-
-// IsZTOnly reports whether process-wide fail-closed ZT-only mode is enabled.
-func IsZTOnly() bool { return ztOnlyMode.Load() }
-
-// ZTOnlyFromEnv reports whether DMZ_ZT_ONLY or TUNNEL_ZT_ONLY requests lockdown.
-func ZTOnlyFromEnv() bool {
-	for _, key := range []string{ZTOnlyEnvVar, TunnelZTOnlyEnvVar} {
-		v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
-		if v == "1" || v == "true" || v == "yes" || v == "on" {
-			return true
-		}
-	}
-	return false
-}
 
 // SetZTFabricDialerForTest overrides the hanzo.ai/fabric dialer for unit tests
 // and returns a restore function. Production always uses hanzo.ai/fabric.DialContext.
@@ -105,7 +80,7 @@ func IsZAPScheme(scheme string) bool {
 }
 
 // ResolveZTTarget extracts the canonical logical hanzozt service name from a
-// URL, host:port, or hostname. It strictly rejects IPv4/IPv6 literals,
+// URL, host:port, or hostname. It unconditionally rejects IPv4/IPv6 literals,
 // localhost, unix sockets, and any non-.zt dotted DNS name so compromised
 // configs can never smuggle a LAN, loopback, or cluster IP through zt:// or zap://.
 func ResolveZTTarget(raw string) (string, bool) {
@@ -164,50 +139,37 @@ func ResolveZTTarget(raw string) (string, bool) {
 	return "", false
 }
 
-// ZTDialer routes *.zt / zt:// / zap:// origin dials over hanzo.ai/fabric
-// (and optional Pure-PQ mTLS 1.3 via zap-proto.io/go/transport) while
-// enforcing fail-closed ZT-only lockdown when ZTOnly or IsZTOnly() is true.
+// ZTDialer unconditionally routes *.zt / zt:// / zap*:// origin dials over
+// hanzo.ai/fabric (with optional Pure-PQ mTLS 1.3 via zap-proto.io/go/transport).
+// There is no raw-TCP/LAN fallback: non-ZT targets are always rejected fail-closed.
 type ZTDialer struct {
-	ZTOnly   bool
-	Fallback func(ctx context.Context, network, addr string) (net.Conn, error)
-	PQTLS    *tls.Config
-	Timeout  time.Duration
+	PQTLS   *tls.Config
+	Timeout time.Duration
 }
 
-func (d *ZTDialer) effectiveZTOnly() bool { return (d != nil && d.ZTOnly) || IsZTOnly() }
-
 // DialContext dials a ZT service via hanzo.ai/fabric with zero DNS lookup.
-// Non-ZT targets are hard-rejected with ErrZTOnlyBlocked in --zt-only mode.
+// Any non-ZT target is unconditionally rejected with ErrNonZTOriginBlocked.
 func (d *ZTDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if svc, ok := ResolveZTTarget(addr); ok {
-		dialCtx := ctx
-		var cancel context.CancelFunc
-		if d != nil && d.Timeout > 0 {
-			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-				dialCtx, cancel = context.WithTimeout(ctx, d.Timeout)
-				defer cancel()
-			}
-		}
-		return currentFabricDial()(dialCtx, svc)
+	svc, ok := ResolveZTTarget(addr)
+	if !ok {
+		return nil, fmt.Errorf("%w: blocked %s dial to %q", ErrNonZTOriginBlocked, network, addr)
 	}
-	if d.effectiveZTOnly() {
-		return nil, fmt.Errorf("%w: blocked %s dial to %q", ErrZTOnlyBlocked, network, addr)
-	}
-	if d != nil && d.Fallback != nil {
-		return d.Fallback(ctx, network, addr)
-	}
-	timeout := defaultZTDialTimeout
+	dialCtx := ctx
+	var cancel context.CancelFunc
 	if d != nil && d.Timeout > 0 {
-		timeout = d.Timeout
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			dialCtx, cancel = context.WithTimeout(ctx, d.Timeout)
+			defer cancel()
+		}
 	}
-	return (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+	return currentFabricDial()(dialCtx, svc)
 }
 
-// DialPurePQContext dials through DialContext (enforcing --zt-only first) and
-// wraps the stream in unconditional Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA).
+// DialPurePQContext dials over hanzo.ai/fabric and wraps the stream in
+// unconditional Pure-PQ mTLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA).
 func (d *ZTDialer) DialPurePQContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	rawConn, err := d.DialContext(ctx, network, addr)
 	if err != nil {
@@ -217,7 +179,11 @@ func (d *ZTDialer) DialPurePQContext(ctx context.Context, network, addr string) 
 	if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
 		host = h
 	}
-	tlsCfg, err := BuildPurePQTLSConfig(d.PQTLS, host)
+	var baseTLS *tls.Config
+	if d != nil {
+		baseTLS = d.PQTLS
+	}
+	tlsCfg, err := BuildPurePQTLSConfig(baseTLS, host)
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, err
@@ -278,7 +244,7 @@ func NormalizeZTOriginURL(u *url.URL) (*url.URL, error) {
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	svc, ok := ResolveZTTarget(u.String())
 	if !ok {
-		return nil, fmt.Errorf("%w: origin %q is not a valid ZT target", ErrZTOnlyBlocked, u.String())
+		return nil, fmt.Errorf("%w: origin %q is not a valid ZT target", ErrNonZTOriginBlocked, u.String())
 	}
 	out := *u
 	switch scheme {

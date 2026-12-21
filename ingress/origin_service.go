@@ -71,10 +71,19 @@ type httpService struct {
 	url            *url.URL
 	hostHeader     string
 	transport      *http.Transport
+	zapRT          http.RoundTripper
 	matchSNIToHost bool
 }
 
 func (o *httpService) start(log *zerolog.Logger, _ <-chan struct{}, cfg OriginRequestConfig) error {
+	if o.url != nil && IsZAPScheme(o.url.Scheme) {
+		ztDialer := &ZTDialer{
+			Timeout: cfg.ConnectTimeout.Duration,
+		}
+		o.zapRT = NewZAPOriginRoundTripper(o.url, ztDialer)
+		o.hostHeader = cfg.HTTPHostHeader
+		return nil
+	}
 	transport, err := newHTTPTransport(o, cfg, log)
 	if err != nil {
 		return err
@@ -363,6 +372,12 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 		httpTransport.TLSClientConfig.ServerName = cfg.OriginServerName
 	}
 
+	if hs, ok := service.(*httpService); ok && hs.url != nil && (hs.url.Scheme == "zt+https" || (hs.url.Scheme == "https" && func() bool { _, ok := ResolveZTTarget(hs.url.String()); return ok }())) {
+		if pqCfg, pqErr := BuildPurePQTLSConfig(httpTransport.TLSClientConfig, hs.url.Hostname()); pqErr == nil {
+			httpTransport.TLSClientConfig = pqCfg
+		}
+	}
+
 	dialer := &net.Dialer{
 		Timeout:   cfg.ConnectTimeout.Duration,
 		KeepAlive: cfg.TCPKeepAlive.Duration,
@@ -375,15 +390,22 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 	dialContext := dialer.DialContext
 	switch service := service.(type) {
 
-	// If this origin is a unix socket, enforce network type "unix".
+	// If this origin is a unix socket, enforce network type "unix" (blocked under --zt-only).
 	case *unixSocketPath:
 		httpTransport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if IsZTOnly() {
+				return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrZTOnlyBlocked, service.path)
+			}
 			return dialContext(ctx, "unix", service.path)
 		}
 
-	// Otherwise, use the regular network config.
+	// Otherwise, route *.zt / zt:// through hanzo.ai/fabric and enforce --zt-only fail-closed.
 	default:
-		httpTransport.DialContext = dialContext
+		ztDialer := &ZTDialer{
+			Fallback: dialContext,
+			Timeout:  cfg.ConnectTimeout.Duration,
+		}
+		httpTransport.DialContext = ztDialer.DialContext
 	}
 
 	return &httpTransport, nil

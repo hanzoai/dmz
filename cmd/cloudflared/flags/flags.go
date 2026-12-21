@@ -132,6 +132,9 @@ const (
 	// DisablePathNormalization disables URL path normalization before matching ingress rules.
 	DisablePathNormalization = "disable-path-normalization"
 
+	// ZTOnly enforces fail-closed Hanzo Zero Trust origin dialing (blocks all non-ZT / LAN / loopback / K8s dials).
+	ZTOnly = "zt-only"
+
 	// LogLevel is the command line flag for the cloudflared logging level
 	LogLevel = "loglevel"
 

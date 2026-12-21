@@ -28,20 +28,39 @@ type HTTPLocalProxy interface {
 }
 
 func (o *unixSocketPath) RoundTrip(req *http.Request) (*http.Response, error) {
+	if IsZTOnly() {
+		return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrZTOnlyBlocked, o.path)
+	}
 	req.URL.Scheme = o.scheme
 	return o.transport.RoundTrip(req)
 }
 
 func (o *httpService) RoundTrip(req *http.Request) (*http.Response, error) {
+	if o.zapRT != nil {
+		if o.hostHeader != "" {
+			req.Header.Set("X-Forwarded-Host", req.Host)
+			req.Host = o.hostHeader
+		}
+		return o.zapRT.RoundTrip(req)
+	}
+
 	// Rewrite the request URL so that it goes to the origin service.
-	req.URL.Host = o.url.Host
-	switch o.url.Scheme {
+	targetURL := o.url
+	if IsZTScheme(o.url.Scheme) {
+		norm, err := NormalizeZTOriginURL(o.url)
+		if err != nil {
+			return nil, err
+		}
+		targetURL = norm
+	}
+	req.URL.Host = targetURL.Host
+	switch targetURL.Scheme {
 	case "ws":
 		req.URL.Scheme = "http"
 	case "wss":
 		req.URL.Scheme = "https"
 	default:
-		req.URL.Scheme = o.url.Scheme
+		req.URL.Scheme = targetURL.Scheme
 	}
 
 	if o.hostHeader != "" {
@@ -86,7 +105,11 @@ func (o *statusCode) RoundTrip(_ *http.Request) (*http.Response, error) {
 }
 
 func (o *rawTCPService) EstablishConnection(ctx context.Context, dest string, logger *zerolog.Logger) (OriginConnection, error) {
-	conn, err := o.dialer.DialContext(ctx, "tcp", dest)
+	ztDialer := &ZTDialer{
+		Fallback: o.dialer.DialContext,
+		Timeout:  o.dialer.Timeout,
+	}
+	conn, err := ztDialer.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +128,11 @@ func (o *tcpOverWSService) EstablishConnection(ctx context.Context, dest string,
 		dest = o.dest
 	}
 
-	conn, err := o.dialer.DialContext(ctx, "tcp", dest)
+	ztDialer := &ZTDialer{
+		Fallback: o.dialer.DialContext,
+		Timeout:  o.dialer.Timeout,
+	}
+	conn, err := ztDialer.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		return nil, err
 	}
@@ -117,5 +144,8 @@ func (o *tcpOverWSService) EstablishConnection(ctx context.Context, dest string,
 }
 
 func (o *socksProxyOverWSService) EstablishConnection(_ context.Context, _ string, _ *zerolog.Logger) (OriginConnection, error) {
+	if IsZTOnly() {
+		return nil, fmt.Errorf("%w: socks-proxy origin blocked", ErrZTOnlyBlocked)
+	}
 	return o.conn, nil
 }

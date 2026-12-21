@@ -1,0 +1,16 @@
+# Canonical CI config for hanzoai/dmz.
+version: 2026.12.3
+images:
+  - name: dmz
+    context: .
+    dockerfile: Dockerfile
+    repo: oci.hanzo.ai/hanzoai/dmz
+    platforms: [linux/amd64, linux/arm64]
+    args:
+      VERSION: '${VERSION}'
+
+test:
+  - name: go-vet
+    run: go vet ./ingress/... ./drivers/... ./validation/... ./orchestration/... ./cmd/dmz/...
+  - name: go-race
+    run: go test -race -count=1 ./drivers/... ./validation/... ./orchestration/... ./ingress/middleware/... ./ingress/origins/... && go test -race -count=1 -run "TestResolveZTTarget|TestZTDialerFailClosedLockdown|TestCloudflaredIngressZTOriginAndLockdown|TestPurePQZAPOriginEndToEnd" ./ingress

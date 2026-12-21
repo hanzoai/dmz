@@ -152,6 +152,7 @@ var (
 		"overwrite-dns",
 		"help",
 		cfdflags.MaxActiveFlows,
+		cfdflags.ZTOnly,
 	}
 )
 
@@ -954,6 +955,13 @@ func configureProxyFlags(shouldHide bool) []cli.Flag {
 				"An unnormalized request path could bypass Cloudflare Access rules and reach a protected origin.",
 			EnvVars: []string{"TUNNEL_DISABLE_PATH_NORMALIZATION"},
 			Value:   true,
+			Hidden:  shouldHide,
+		}),
+		altsrc.NewBoolFlag(&cli.BoolFlag{
+			Name:    cfdflags.ZTOnly,
+			Usage:   "Fail-closed DMZ lockdown: allow ONLY Hanzo Zero Trust (zt://, zap*://, *.zt) origins; reject all raw IP, LAN, loopback, and non-.zt DNS dials.",
+			EnvVars: []string{ingress.ZTOnlyEnvVar, ingress.TunnelZTOnlyEnvVar},
+			Value:   false,
 			Hidden:  shouldHide,
 		}),
 		altsrc.NewDurationFlag(&cli.DurationFlag{

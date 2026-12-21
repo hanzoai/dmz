@@ -22,7 +22,7 @@ const (
 )
 
 var (
-	supportedProtocols = []string{"http", "https", "rdp", "ssh", "smb", "tcp"}
+	supportedProtocols = []string{"http", "https", "rdp", "ssh", "smb", "tcp", "zt", "zt+http", "zt+https", "zap", "zap+pq", "zap+purepq", "zap+zt", "zap+pq+zt", "zap+purepq+zt"}
 	validationTimeout  = time.Duration(30 * time.Second)
 )
 

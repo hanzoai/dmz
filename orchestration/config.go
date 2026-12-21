@@ -24,6 +24,8 @@ type Config struct {
 	OriginDialerService *ingress.OriginDialerService
 	// DisablePathNormalization is a process-local override for ingress matching.
 	DisablePathNormalization bool
+	// ZTOnly is a process-local fail-closed lockdown that survives remote config pushes.
+	ZTOnly bool
 
 	// Extra settings used to configure this instance but that are not eligible for remotely management
 	// ie. (--protocol, --loglevel, ...)

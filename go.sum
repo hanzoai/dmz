@@ -315,6 +315,8 @@ github.com/hanzozt/secretstream v0.1.51 h1:pnBqlC7q2AEqyC313XI8aOoBpZ9lBAPvS7s0t
 github.com/hanzozt/secretstream v0.1.51/go.mod h1:Qj6YLUFvkqeXdSsbUQL2gFD1I35yolrxRGK6sSEGbp4=
 github.com/hanzozt/transport/v2 v2.0.216 h1:C3NCBPGVEUTUcUjuEacabb3nla6XwkWG8jhWu0v82dg=
 github.com/hanzozt/transport/v2 v2.0.216/go.mod h1:1QgPYsiwa5xkazsVn/YJgAHcqxJ9dSICH6AXjpYaMCk=
+github.com/hanzozt/transport/v2 v2.0.221 h1:JWJahdTRKoo/696a0upchgg2kRPnebzavL5mDgZu+0c=
+github.com/hanzozt/transport/v2 v2.0.221/go.mod h1:lud32VknT/1JPg2+7GnOoDOJdWW1xThGKJyGZiOcSv0=
 github.com/hashicorp/consul/api v1.1.0/go.mod h1:VmuI/Lkw1nC05EYQWNKwWGbkg+FbDBtguAZLlVdkD9Q=
 github.com/hashicorp/consul/sdk v0.1.1/go.mod h1:VKf9jXwCTEY1QZP2MOLRhb5i/I/ssyNV1vwHyQBF0x8=
 github.com/hashicorp/errwrap v1.0.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=
@@ -980,6 +982,8 @@ gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 hanzo.ai/fabric v0.1.1 h1:twg44zwl+50DK4RIY0GIzQH/KgZ9eUh5BZ4KmuhCEDs=
 hanzo.ai/fabric v0.1.1/go.mod h1:WS3pbiCIoJLEOu4NVWMSa7NQPTDTHe36LjevPdrr8Ec=
+hanzo.ai/fabric v0.1.2 h1:ElY+fgbZ03BuTLTxRTsn4MN3mvy7d/6tdHGFlW3LiNs=
+hanzo.ai/fabric v0.1.2/go.mod h1:ojYB3rJwJbYecjBa4UgjOihpup8nnGt5P5MbWo7pj7A=
 honnef.co/go/tools v0.0.0-20190102054323-c2f93a96b099/go.mod h1:rf3lG4BRIbNafJWhAfAdb/ePZxsR/4RtNHQocxwk9r4=
 honnef.co/go/tools v0.0.0-20190106161140-3f1c8253044a/go.mod h1:rf3lG4BRIbNafJWhAfAdb/ePZxsR/4RtNHQocxwk9r4=
 honnef.co/go/tools v0.0.0-20190418001031-e561f6794a2a/go.mod h1:rf3lG4BRIbNafJWhAfAdb/ePZxsR/4RtNHQocxwk9r4=

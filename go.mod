@@ -104,7 +104,7 @@ require (
 	github.com/hanzozt/metrics v1.4.6 // indirect
 	github.com/hanzozt/sdk-golang v1.6.1 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
-	github.com/hanzozt/transport/v2 v2.0.216 // indirect
+	github.com/hanzozt/transport/v2 v2.0.221 // indirect
 	github.com/kataras/go-events v0.0.3 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.5 // indirect
@@ -154,7 +154,7 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720211330-0afa2a65878a // indirect
 	google.golang.org/grpc v1.83.2 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
-	hanzo.ai/fabric v0.1.1 // indirect
+	hanzo.ai/fabric v0.1.2 // indirect
 	zap-proto.io/go v1.9.10 // indirect
 	zap-proto.io/http v0.3.14 // indirect
 )

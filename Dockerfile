@@ -28,15 +28,15 @@ RUN go build -trimpath \
     -ldflags="-s -w -X main.Version=${VERSION} -X main.BuildTime=${BUILD_TIME} -X github.com/cloudflare/cloudflared/metrics.Runtime=virtual" \
     -o /out/dmz ./cmd/dmz
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM oci.hanzo.ai/hanzoai/os:static
 
-LABEL org.opencontainers.image.source="https://github.com/hanzoai/dmz" \
+LABEL org.opencontainers.image.source="https://git.hanzo.ai/hanzoai/dmz" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.description="Hanzo hardened public DMZ plane with Pure-PQ hanzozt (zt://) + ZAP origin dialer"
 
-COPY --from=builder --chown=65532:65532 /out/dmz /usr/local/bin/dmz
+COPY --from=builder --chown=1000:1000 /out/dmz /usr/local/bin/dmz
 
-USER 65532:65532
+USER 1000:1000
 
 ENV NO_AUTOUPDATE=true
 

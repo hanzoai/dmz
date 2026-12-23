@@ -412,6 +412,97 @@ func TestPurePQZAPOriginEndToEnd(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrNonZTOriginBlocked))
 }
 
+func TestZAPOriginReusesPooledPurePQConnection(t *testing.T) {
+	caPool, serverCert, clientCert := genPurePQTestPKI(t, "ingress.zt")
+	serverTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	})
+	clientTLS := &tls.Config{
+		RootCAs:      caPool,
+		Certificates: []tls.Certificate{clientCert},
+		ServerName:   hzfabric.MeshInternalSNI,
+	}
+
+	var dials int
+	var mu sync.Mutex
+	restore := SetZTFabricDialerForTest(func(_ context.Context, _ string) (net.Conn, error) {
+		mu.Lock()
+		dials++
+		mu.Unlock()
+		clientPipe, serverPipe := net.Pipe()
+		go func() {
+			defer func() { _ = serverPipe.Close() }()
+			tlsSrv := tls.Server(serverPipe, serverTLS)
+			if err := tlsSrv.Handshake(); err != nil {
+				return
+			}
+			br := bufio.NewReader(tlsSrv)
+			for {
+				reqFrame, err := readZAPFrame(br)
+				if err != nil {
+					return
+				}
+				freq := fasthttp.AcquireRequest()
+				err = zaphttp.UnmarshalRequest(reqFrame, freq)
+				if err != nil {
+					fasthttp.ReleaseRequest(freq)
+					return
+				}
+				uri := string(freq.RequestURI())
+				fasthttp.ReleaseRequest(freq)
+
+				fresp := fasthttp.AcquireResponse()
+				fresp.SetStatusCode(http.StatusOK)
+				fresp.SetBodyString("ok:" + uri)
+				respFrame, err := zaphttp.MarshalResponse(fresp)
+				fasthttp.ReleaseResponse(fresp)
+				if err != nil || writeZAPFrame(tlsSrv, respFrame) != nil {
+					return
+				}
+			}
+		}()
+		return clientPipe, nil
+	})
+	defer restore()
+
+	targetURL, err := url.Parse("zap+pq://ingress:9653")
+	require.NoError(t, err)
+	rt := NewZAPOriginRoundTripper(targetURL, &ZTDialer{PQTLS: clientTLS})
+
+	for _, path := range []string{"/v1/iam/a", "/v1/iam/b", "/v1/iam/c"} {
+		resp, err := rt.RoundTrip(httptestRequest("hanzo.ai", path))
+		require.NoError(t, err)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		assert.Equal(t, "ok:"+path, string(body))
+	}
+	mu.Lock()
+	assert.Equal(t, 1, dials, "sequential requests must reuse one pooled Pure-PQ connection")
+	mu.Unlock()
+}
+
+func TestBuildPurePQTLSConfigCachesAssetsAndEnforcesTLS13(t *testing.T) {
+	pqTLSCacheMu.Lock()
+	pqTLSCache = nil
+	pqTLSCacheMu.Unlock()
+
+	c1, err := BuildPurePQTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12}, "ingress.zt")
+	require.NoError(t, err)
+	assert.Equal(t, uint16(tls.VersionTLS13), c1.MinVersion)
+
+	pqTLSCacheMu.RLock()
+	first := pqTLSCache
+	pqTLSCacheMu.RUnlock()
+	require.NotNil(t, first)
+
+	c2, err := BuildPurePQTLSConfig(nil, "ingress.zt")
+	require.NoError(t, err)
+	assert.Equal(t, uint16(tls.VersionTLS13), c2.MinVersion)
+	assert.Same(t, c1.RootCAs, c2.RootCAs, "RootCAs must reuse cached pool within TTL")
+}
+
 func httptestRequest(host, path string) *http.Request {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+host+path, nil)
 	req.Host = host

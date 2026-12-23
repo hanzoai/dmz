@@ -6,6 +6,7 @@ package ingress
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +20,59 @@ import (
 	zaptransport "zap-proto.io/go/transport"
 )
 
-const defaultZTDialTimeout = 15 * time.Second
+const (
+	defaultZTDialTimeout = 15 * time.Second
+	pqTLSCacheTTL        = 30 * time.Second
+)
+
+type pqTLSCacheEntry struct {
+	loadedAt time.Time
+	roots    *x509.CertPool
+	files    hzfabric.PQTLSFiles
+	cert     tls.Certificate
+	hasCert  bool
+}
+
+var (
+	pqTLSCacheMu sync.RWMutex
+	pqTLSCache   *pqTLSCacheEntry
+)
+
+func cachedPurePQTLSAssets(now time.Time) (*pqTLSCacheEntry, error) {
+	pqTLSCacheMu.RLock()
+	entry := pqTLSCache
+	pqTLSCacheMu.RUnlock()
+	if entry != nil && now.Sub(entry.loadedAt) < pqTLSCacheTTL {
+		return entry, nil
+	}
+
+	roots, err := hzfabric.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("dmz: load dual-trust cert pool: %w", err)
+	}
+	files, err := hzfabric.ResolvePQTLSFiles(hzfabric.PQTLSFiles{})
+	if err != nil {
+		return nil, err
+	}
+	next := &pqTLSCacheEntry{
+		loadedAt: now,
+		roots:    roots,
+		files:    files,
+	}
+	if files.CertFile != "" && files.KeyFile != "" {
+		cert, loadErr := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
+		if loadErr != nil {
+			return nil, fmt.Errorf("dmz: load pure-pq client keypair: %w", loadErr)
+		}
+		next.cert = cert
+		next.hasCert = true
+	}
+
+	pqTLSCacheMu.Lock()
+	pqTLSCache = next
+	pqTLSCacheMu.Unlock()
+	return next, nil
+}
 
 // ErrNonZTOriginBlocked is returned unconditionally whenever an origin dial
 // targets anything outside the Hanzo Zero Trust fabric (raw IPv4/IPv6, RFC1918
@@ -203,27 +256,23 @@ func BuildPurePQTLSConfig(base *tls.Config, dialHost string) (*tls.Config, error
 	if base != nil {
 		cfg = base.Clone()
 	}
-	if cfg.RootCAs == nil {
-		roots, err := hzfabric.SystemCertPool()
+	var assets *pqTLSCacheEntry
+	if cfg.RootCAs == nil || len(cfg.Certificates) == 0 || (cfg.ServerName == "" && !cfg.InsecureSkipVerify) {
+		var err error
+		assets, err = cachedPurePQTLSAssets(time.Now())
 		if err != nil {
-			return nil, fmt.Errorf("dmz: load dual-trust cert pool: %w", err)
+			return nil, err
 		}
-		cfg.RootCAs = roots
 	}
-	files, err := hzfabric.ResolvePQTLSFiles(hzfabric.PQTLSFiles{})
-	if err != nil {
-		return nil, err
+	if cfg.RootCAs == nil {
+		cfg.RootCAs = assets.roots
 	}
-	if len(cfg.Certificates) == 0 && files.CertFile != "" && files.KeyFile != "" {
-		cert, loadErr := tls.LoadX509KeyPair(files.CertFile, files.KeyFile)
-		if loadErr != nil {
-			return nil, fmt.Errorf("dmz: load pure-pq client keypair: %w", loadErr)
-		}
-		cfg.Certificates = []tls.Certificate{cert}
+	if len(cfg.Certificates) == 0 && assets.hasCert {
+		cfg.Certificates = []tls.Certificate{assets.cert}
 	}
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
-		if files.ServerName != "" {
-			cfg.ServerName = files.ServerName
+		if assets.files.ServerName != "" {
+			cfg.ServerName = assets.files.ServerName
 		} else {
 			var clientCert tls.Certificate
 			if len(cfg.Certificates) > 0 {
@@ -232,6 +281,7 @@ func BuildPurePQTLSConfig(base *tls.Config, dialHost string) (*tls.Config, error
 			cfg.ServerName = hzfabric.MeshServerName(dialHost, clientCert)
 		}
 	}
+	cfg.MinVersion = tls.VersionTLS13
 	return zaptransport.PurePQTLSConfig(cfg), nil
 }
 

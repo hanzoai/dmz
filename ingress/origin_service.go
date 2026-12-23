@@ -358,15 +358,23 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 		return nil, errors.Wrap(err, "Error loading cert pool")
 	}
 
+	maxIdle := cfg.KeepAliveConnections
+	if maxIdle <= 0 {
+		maxIdle = defaultKeepAliveConnections
+	}
 	httpTransport := http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          cfg.KeepAliveConnections,
-		MaxIdleConnsPerHost:   cfg.KeepAliveConnections,
+		MaxIdleConns:          maxIdle,
+		MaxIdleConnsPerHost:   maxIdle,
 		IdleConnTimeout:       cfg.KeepAliveTimeout.Duration,
 		TLSHandshakeTimeout:   cfg.TLSTimeout.Duration,
 		ExpectContinueTimeout: 1 * time.Second,
-		TLSClientConfig:       &tls.Config{RootCAs: originCertPool, InsecureSkipVerify: cfg.NoTLSVerify},
-		ForceAttemptHTTP2:     cfg.Http2Origin,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			RootCAs:            originCertPool,
+			InsecureSkipVerify: cfg.NoTLSVerify,
+		},
+		ForceAttemptHTTP2: cfg.Http2Origin,
 	}
 	if _, isHelloWorld := service.(*helloWorld); !isHelloWorld && cfg.OriginServerName != "" {
 		httpTransport.TLSClientConfig.ServerName = cfg.OriginServerName
@@ -387,6 +395,21 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 	default:
 		ztDialer := &ZTDialer{Timeout: cfg.ConnectTimeout.Duration}
 		httpTransport.DialContext = ztDialer.DialContext
+		if cfg.MatchSNIToHost {
+			baseTLS := httpTransport.TLSClientConfig.Clone()
+			httpTransport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, dialErr := ztDialer.DialContext(ctx, network, addr)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				tlsCfg := baseTLS.Clone()
+				if sni, ok := ctx.Value(originSNIKey{}).(string); ok && sni != "" {
+					tlsCfg.ServerName = sni
+				}
+				tlsCfg.MinVersion = tls.VersionTLS13
+				return tls.Client(conn, tlsCfg), nil
+			}
+		}
 	}
 
 	return &httpTransport, nil

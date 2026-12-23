@@ -2,9 +2,7 @@ package ingress
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"net"
 	"net/http"
 
 	"github.com/rs/zerolog"
@@ -30,6 +28,8 @@ type HTTPLocalProxy interface {
 func (o *unixSocketPath) RoundTrip(_ *http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("%w: unix socket origin %q blocked", ErrNonZTOriginBlocked, o.path)
 }
+
+type originSNIKey struct{}
 
 func (o *httpService) RoundTrip(req *http.Request) (*http.Response, error) {
 	if o.zapRT != nil {
@@ -67,24 +67,16 @@ func (o *httpService) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if o.matchSNIToHost {
-		o.SetOriginServerName(req)
+		req = req.WithContext(context.WithValue(req.Context(), originSNIKey{}, req.Host))
 	}
 
 	return o.transport.RoundTrip(req)
 }
 
 func (o *httpService) SetOriginServerName(req *http.Request) {
-	o.transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := o.transport.DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		return tls.Client(conn, &tls.Config{
-			RootCAs:            o.transport.TLSClientConfig.RootCAs,
-			InsecureSkipVerify: o.transport.TLSClientConfig.InsecureSkipVerify, // nolint: gosec
-			ServerName:         req.Host,
-		}), nil
-	}
+	// Kept for callers that call SetOriginServerName directly; transport.DialTLSContext
+	// is configured once in newHTTPTransport and reads originSNIKey from ctx race-free.
+	*req = *req.WithContext(context.WithValue(req.Context(), originSNIKey{}, req.Host))
 }
 
 func (o *statusCode) RoundTrip(_ *http.Request) (*http.Response, error) {

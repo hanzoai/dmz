@@ -26,15 +26,24 @@ const (
 	defaultMaxZAPOriginBody = 64 << 20
 	zapOriginReadTimeout    = 30 * time.Second
 	zapOriginWriteTimeout   = 15 * time.Second
+	zapOriginMaxIdleConns   = 64
+	zapOriginIdleTimeout    = 60 * time.Second
 )
 
+type pooledZAPConn struct {
+	conn       net.Conn
+	br         *bufio.Reader
+	returnedAt time.Time
+}
+
 // ZAPOriginRoundTripper sends HTTP requests to a zap:// / zap+pq:// / zap+purepq://
-// origin over a Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA) connection dialed
-// through ZTDialer (enforcing --zt-only fail-closed lockdown).
+// origin over pooled Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA) connections dialed
+// through ZTDialer (enforcing unconditional ZT-only fail-closed lockdown).
 type ZAPOriginRoundTripper struct {
 	targetURL *url.URL
 	dialer    *ZTDialer
 	maxBody   int64
+	idle      chan pooledZAPConn
 }
 
 // NewZAPOriginRoundTripper creates a Pure-PQ ZAP-HTTP RoundTripper for targetURL.
@@ -46,11 +55,48 @@ func NewZAPOriginRoundTripper(targetURL *url.URL, dialer *ZTDialer) *ZAPOriginRo
 		targetURL: targetURL,
 		dialer:    dialer,
 		maxBody:   defaultMaxZAPOriginBody,
+		idle:      make(chan pooledZAPConn, zapOriginMaxIdleConns),
 	}
 }
 
-// RoundTrip encodes req into a zap-proto.io/http binary frame, sends it over
-// Pure-PQ mTLS 1.3 via ZTDialer, and decodes the ZAP-HTTP response.
+func (z *ZAPOriginRoundTripper) acquire(req *http.Request, addr string) (pooledZAPConn, bool, error) {
+	for {
+		select {
+		case pc := <-z.idle:
+			if time.Since(pc.returnedAt) > zapOriginIdleTimeout {
+				_ = pc.conn.Close()
+				continue
+			}
+			return pc, true, nil
+		default:
+			conn, err := z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
+			if err != nil {
+				return pooledZAPConn{}, false, err
+			}
+			return pooledZAPConn{
+				conn: conn,
+				br:   bufio.NewReaderSize(conn, 16<<10),
+			}, false, nil
+		}
+	}
+}
+
+func (z *ZAPOriginRoundTripper) release(pc pooledZAPConn) {
+	_ = pc.conn.SetDeadline(time.Time{})
+	pc.returnedAt = time.Now()
+	select {
+	case z.idle <- pc:
+	default:
+		_ = pc.conn.Close()
+	}
+}
+
+func isIdempotentMethod(method string) bool {
+	return method == "" || method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+// RoundTrip encodes req into a zap-proto.io/http binary frame, sends it over a
+// pooled Pure-PQ mTLS 1.3 connection via ZTDialer, and decodes the ZAP-HTTP response.
 func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
@@ -75,26 +121,45 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	if port := z.targetURL.Port(); port != "" {
 		addr = net.JoinHostPort(addr, port)
 	}
-	conn, err := z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = conn.Close() }()
 
-	if d, ok := req.Context().Deadline(); ok {
-		_ = conn.SetDeadline(d)
-	} else {
-		_ = conn.SetWriteDeadline(time.Now().Add(zapOriginWriteTimeout))
+	attempts := 1
+	if isIdempotentMethod(req.Method) {
+		attempts = 2
 	}
-	if err := writeZAPFrame(conn, frame); err != nil {
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		pc, reused, err := z.acquire(req, addr)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := z.exchange(req, pc, frame)
+		if err == nil {
+			z.release(pc)
+			return resp, nil
+		}
+		_ = pc.conn.Close()
+		lastErr = err
+		if !reused || req.Context().Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (z *ZAPOriginRoundTripper) exchange(req *http.Request, pc pooledZAPConn, frame []byte) (*http.Response, error) {
+	if d, ok := req.Context().Deadline(); ok {
+		_ = pc.conn.SetDeadline(d)
+	} else {
+		_ = pc.conn.SetWriteDeadline(time.Now().Add(zapOriginWriteTimeout))
+	}
+	if err := writeZAPFrame(pc.conn, frame); err != nil {
 		return nil, fmt.Errorf("dmz/zap: write request frame: %w", err)
 	}
 
 	if _, hasDeadline := req.Context().Deadline(); !hasDeadline {
-		_ = conn.SetReadDeadline(time.Now().Add(zapOriginReadTimeout))
+		_ = pc.conn.SetReadDeadline(time.Now().Add(zapOriginReadTimeout))
 	}
-	br := bufio.NewReaderSize(conn, 16<<10)
-	respFrame, err := readZAPFrame(br)
+	respFrame, err := readZAPFrame(pc.br)
 	if err != nil {
 		return nil, fmt.Errorf("dmz/zap: read response frame: %w", err)
 	}
@@ -113,7 +178,7 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		}
 		var buf bytes.Buffer
 		for {
-			chunkFrame, rerr := readZAPFrame(br)
+			chunkFrame, rerr := readZAPFrame(pc.br)
 			if rerr != nil {
 				return nil, fmt.Errorf("dmz/zap: read stream chunk: %w", rerr)
 			}

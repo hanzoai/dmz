@@ -213,10 +213,10 @@ func (d *ZTDialer) DialContext(ctx context.Context, network, addr string) (net.C
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if d != nil && d.Timeout > 0 {
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			dialCtx, cancel = context.WithTimeout(ctx, d.Timeout)
-			defer cancel()
-		}
+		// WithTimeout preserves a tighter caller deadline. A long request
+		// budget must never extend the configured connection budget.
+		dialCtx, cancel = context.WithTimeout(ctx, d.Timeout)
+		defer cancel()
 	}
 	return currentFabricDial()(dialCtx, svc)
 }

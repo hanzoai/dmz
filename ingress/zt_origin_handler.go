@@ -40,7 +40,8 @@ func NewZTOriginHandler(originURL string, pqTLS *tls.Config) (http.Handler, erro
 		tr := &http.Transport{
 			DialContext:         dialer.DialContext,
 			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        100,
+			MaxIdleConns:        defaultKeepAliveConnections,
+			MaxIdleConnsPerHost: defaultKeepAliveConnections,
 			IdleConnTimeout:     90 * time.Second,
 			TLSHandshakeTimeout: 10 * time.Second,
 		}

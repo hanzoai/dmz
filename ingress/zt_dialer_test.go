@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"sync"
@@ -507,4 +508,42 @@ func httptestRequest(host, path string) *http.Request {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+host+path, nil)
 	req.Host = host
 	return req
+}
+
+func TestZTOriginDialBudget(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		parent, dial time.Duration
+	}{
+		{"shorter dial", time.Minute, time.Second},
+		{"shorter parent", time.Second, time.Minute},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, cancel := context.WithTimeout(context.Background(), tt.parent)
+			defer cancel()
+			called := false
+			defer SetZTFabricDialerForTest(func(ctx context.Context, service string) (net.Conn, error) {
+				called = true
+				end, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.LessOrEqual(t, time.Until(end), min(tt.parent, tt.dial))
+				require.NoError(t, ctx.Err())
+				return nil, io.EOF
+			})()
+			d := ZTDialer{Timeout: tt.dial}
+			_, err := d.DialContext(parent, "tcp", "ingress.zt:8787")
+			require.ErrorIs(t, err, io.EOF)
+			require.True(t, called)
+			require.NoError(t, parent.Err())
+		})
+	}
+}
+
+func TestZTOriginPoolAllowsConcurrentReuse(t *testing.T) {
+	h, err := NewZTOriginHandler("zt://ingress", nil)
+	require.NoError(t, err)
+	tr := h.(*httputil.ReverseProxy).Transport.(*http.Transport)
+	require.Greater(t, tr.MaxIdleConnsPerHost, http.DefaultMaxIdleConnsPerHost)
+	require.Equal(t, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	require.Positive(t, tr.IdleConnTimeout)
 }

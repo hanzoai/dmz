@@ -154,7 +154,7 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720211330-0afa2a65878a // indirect
 	google.golang.org/grpc v1.83.2 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
-	hanzo.ai/fabric v0.1.2 // indirect
+	hanzo.ai/fabric v0.1.3 // indirect
 	zap-proto.io/go v1.9.10 // indirect
 	zap-proto.io/http v0.3.14 // indirect
 )

@@ -28,6 +28,7 @@ require (
 	github.com/shirou/gopsutil/v4 v4.26.3
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli/v2 v2.3.0
+	github.com/valyala/fasthttp v1.70.0
 	go.opentelemetry.io/contrib/propagators v0.22.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.47.0
@@ -44,7 +45,10 @@ require (
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/natefinch/lumberjack.v2 v2.0.0
 	gopkg.in/yaml.v3 v3.0.1
+	hanzo.ai/fabric v0.1.4
 	nhooyr.io/websocket v1.8.17
+	zap-proto.io/go v1.9.10
+	zap-proto.io/http v0.3.14
 	zombiezen.com/go/capnproto2 v2.18.0+incompatible
 )
 
@@ -102,7 +106,7 @@ require (
 	github.com/hanzozt/foundation/v2 v2.0.92 // indirect
 	github.com/hanzozt/identity v1.0.129 // indirect
 	github.com/hanzozt/metrics v1.4.6 // indirect
-	github.com/hanzozt/sdk-golang v1.6.1 // indirect
+	github.com/hanzozt/sdk-golang v1.6.4 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
 	github.com/hanzozt/transport/v2 v2.0.221 // indirect
 	github.com/kataras/go-events v0.0.3 // indirect
@@ -137,7 +141,6 @@ require (
 	github.com/tklauser/go-sysconf v0.3.16 // indirect
 	github.com/tklauser/numcpus v0.11.0 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
-	github.com/valyala/fasthttp v1.70.0 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	github.com/zitadel/logging v0.7.0 // indirect
 	github.com/zitadel/oidc/v3 v3.45.4 // indirect
@@ -154,9 +157,6 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720211330-0afa2a65878a // indirect
 	google.golang.org/grpc v1.83.2 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
-	hanzo.ai/fabric v0.1.3 // indirect
-	zap-proto.io/go v1.9.10 // indirect
-	zap-proto.io/http v0.3.14 // indirect
 )
 
 replace github.com/urfave/cli/v2 => github.com/ipostelnik/cli/v2 v2.3.1-0.20210324024421-b6ea8234fe3d

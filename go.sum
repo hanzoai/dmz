@@ -317,6 +317,8 @@ github.com/hanzozt/transport/v2 v2.0.216 h1:C3NCBPGVEUTUcUjuEacabb3nla6XwkWG8jhW
 github.com/hanzozt/transport/v2 v2.0.216/go.mod h1:1QgPYsiwa5xkazsVn/YJgAHcqxJ9dSICH6AXjpYaMCk=
 github.com/hanzozt/transport/v2 v2.0.221 h1:JWJahdTRKoo/696a0upchgg2kRPnebzavL5mDgZu+0c=
 github.com/hanzozt/transport/v2 v2.0.221/go.mod h1:lud32VknT/1JPg2+7GnOoDOJdWW1xThGKJyGZiOcSv0=
+github.com/hanzozt/transport/v2 v2.0.222 h1:2sKLNF1f0aTdzDaAHuOggGAMw5yjfzSqWNmU7zyabqA=
+github.com/hanzozt/transport/v2 v2.0.222/go.mod h1:lud32VknT/1JPg2+7GnOoDOJdWW1xThGKJyGZiOcSv0=
 github.com/hashicorp/consul/api v1.1.0/go.mod h1:VmuI/Lkw1nC05EYQWNKwWGbkg+FbDBtguAZLlVdkD9Q=
 github.com/hashicorp/consul/sdk v0.1.1/go.mod h1:VKf9jXwCTEY1QZP2MOLRhb5i/I/ssyNV1vwHyQBF0x8=
 github.com/hashicorp/errwrap v1.0.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=

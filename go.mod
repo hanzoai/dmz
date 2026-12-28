@@ -108,7 +108,7 @@ require (
 	github.com/hanzozt/metrics v1.4.6 // indirect
 	github.com/hanzozt/sdk-golang v1.6.4 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
-	github.com/hanzozt/transport/v2 v2.0.221 // indirect
+	github.com/hanzozt/transport/v2 v2.0.222 // indirect
 	github.com/kataras/go-events v0.0.3 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.5 // indirect

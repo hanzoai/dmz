@@ -45,7 +45,7 @@ require (
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/natefinch/lumberjack.v2 v2.0.0
 	gopkg.in/yaml.v3 v3.0.1
-	hanzo.ai/fabric v0.1.4
+	hanzo.ai/fabric v0.1.5
 	nhooyr.io/websocket v1.8.17
 	zap-proto.io/go v1.9.10
 	zap-proto.io/http v0.3.14
@@ -101,12 +101,12 @@ require (
 	github.com/gorilla/mux v1.8.1 // indirect
 	github.com/gorilla/securecookie v1.1.2 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect
-	github.com/hanzozt/channel/v4 v4.3.10 // indirect
+	github.com/hanzozt/channel/v4 v4.3.12 // indirect
 	github.com/hanzozt/edge-api v0.27.7 // indirect
 	github.com/hanzozt/foundation/v2 v2.0.92 // indirect
-	github.com/hanzozt/identity v1.0.129 // indirect
+	github.com/hanzozt/identity v1.0.130 // indirect
 	github.com/hanzozt/metrics v1.4.6 // indirect
-	github.com/hanzozt/sdk-golang v1.6.4 // indirect
+	github.com/hanzozt/sdk-golang v1.6.6 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
 	github.com/hanzozt/transport/v2 v2.0.222 // indirect
 	github.com/kataras/go-events v0.0.3 // indirect

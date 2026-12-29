@@ -48,7 +48,7 @@ func NewZTOriginHandler(originURL string, pqTLS *tls.Config) (http.Handler, erro
 		if pqTLS != nil {
 			tr.TLSClientConfig = zaptransport.PurePQTLSConfig(pqTLS)
 		}
-		rt = tr
+		rt = withIngressDrain(u, tr)
 	}
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.Transport = rt

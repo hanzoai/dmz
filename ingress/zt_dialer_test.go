@@ -485,6 +485,11 @@ func TestZAPOriginReusesPooledPurePQConnection(t *testing.T) {
 }
 
 func TestBuildPurePQTLSConfigCachesAssetsAndEnforcesTLS13(t *testing.T) {
+	// This cache test must never read a host workload identity.
+	t.Cleanup(hzfabric.SetDefaultPQTLSPathForTest(t.TempDir()))
+	for _, key := range []string{"HANZO_PQ_TLS_DIR", "HANZO_ZAP_TLS_CERT", "HANZO_ZAP_TLS_KEY", "HANZO_ZAP_TLS_CA", "HANZO_PQ_TLS_CA"} {
+		t.Setenv(key, "")
+	}
 	pqTLSCacheMu.Lock()
 	pqTLSCache = nil
 	pqTLSCacheMu.Unlock()
@@ -542,7 +547,7 @@ func TestZTOriginDialBudget(t *testing.T) {
 func TestZTOriginPoolAllowsConcurrentReuse(t *testing.T) {
 	h, err := NewZTOriginHandler("zt://ingress", nil)
 	require.NoError(t, err)
-	tr := h.(*httputil.ReverseProxy).Transport.(*http.Transport)
+	tr := h.(*httputil.ReverseProxy).Transport.(*ingressTransport).current
 	require.Greater(t, tr.MaxIdleConnsPerHost, http.DefaultMaxIdleConnsPerHost)
 	require.Equal(t, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
 	require.Positive(t, tr.IdleConnTimeout)

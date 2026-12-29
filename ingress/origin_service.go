@@ -70,7 +70,7 @@ func (o unixSocketPath) MarshalJSON() ([]byte, error) {
 type httpService struct {
 	url            *url.URL
 	hostHeader     string
-	transport      *http.Transport
+	transport      http.RoundTripper
 	zapRT          http.RoundTripper
 	matchSNIToHost bool
 }
@@ -89,7 +89,7 @@ func (o *httpService) start(log *zerolog.Logger, _ <-chan struct{}, cfg OriginRe
 		return err
 	}
 	o.hostHeader = cfg.HTTPHostHeader
-	o.transport = transport
+	o.transport = withIngressDrain(o.url, transport)
 	o.matchSNIToHost = cfg.MatchSNIToHost
 	return nil
 }

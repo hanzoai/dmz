@@ -1,5 +1,5 @@
 # Canonical CI config for hanzoai/dmz.
-version: 2026.12.8
+version: 2026.12.10
 images:
   - name: dmz
     context: .
@@ -11,6 +11,23 @@ images:
 
 test:
   - name: go-vet
-    run: go vet ./ingress/... ./drivers/... ./validation/... ./orchestration/... ./cmd/dmz/...
+    run: |
+      set -eu
+      . .ci/dmz-go-env.sh
+      go vet ./ingress/... ./drivers/... ./validation/... ./orchestration/... ./cmd/dmz/...
   - name: go-race
-    run: go test -race -count=1 ./drivers/... ./validation/... ./orchestration/... ./ingress/middleware/... ./ingress/origins/... && go test -race -count=1 -run "TestResolveZTTarget|TestZTDialerUnconditionalFailClosed|TestCloudflaredIngressUnconditionalZTOnly|TestPurePQZAPOriginEndToEnd|TestZTIngress|TestZTOrigin" ./ingress
+    run: |
+      set -eu
+      . .ci/dmz-go-env.sh
+      go test -race -count=1 ./drivers/... ./validation/... ./orchestration/... ./ingress/middleware/... ./ingress/origins/...
+      go test -race -count=1 -run "TestResolveZTTarget|TestZTDialerUnconditionalFailClosed|TestCloudflaredIngressUnconditionalZTOnly|TestPurePQZAPOriginEndToEnd|TestZTIngress|TestZTOrigin|TestZAPOriginReusesPooledPurePQConnection|TestBuildPurePQTLSConfigCachesAssetsAndEnforcesTLS13" ./ingress
+  - name: dmz-smoke
+    run: |
+      set -eu
+      . .ci/dmz-go-env.sh
+      tmp=$(mktemp -d)
+      trap 'rm -f "$tmp/dmz"; rmdir "$tmp"' EXIT
+      CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$tmp/dmz" ./cmd/dmz
+      version=$(yq -r '.version' hanzo.yml)
+      "$tmp/dmz" version | grep -F "hanzo-dmz $version (built "
+      "$tmp/dmz" drivers | grep -Fx cloudflare

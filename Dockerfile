@@ -7,7 +7,7 @@ FROM golang:1.27.5 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=2026.12.8
+ARG VERSION=2026.12.10
 ARG BUILD_TIME=unknown
 
 ENV GO111MODULE=on \
@@ -20,13 +20,15 @@ ENV GO111MODULE=on \
 WORKDIR /src
 
 COPY go.mod go.sum ./
-RUN go mod download
+COPY .ci/dmz-go-env.sh .ci/
+# Prefetch the Factory pins. Build resolves only the target graph.
+RUN . .ci/dmz-go-env.sh && go mod download github.com/hanzozt/sdk-golang github.com/hanzozt/transport/v2
 
 COPY . .
 
-RUN go build -trimpath \
+RUN . .ci/dmz-go-env.sh && go build -mod=readonly -trimpath \
     -ldflags="-s -w -X main.Version=${VERSION} -X main.BuildTime=${BUILD_TIME} -X github.com/cloudflare/cloudflared/metrics.Runtime=virtual" \
-    -o /out/dmz ./cmd/dmz
+    -o /out/dmz ./cmd/dmz && go mod verify
 
 FROM oci.hanzo.ai/hanzoai/os:static
 

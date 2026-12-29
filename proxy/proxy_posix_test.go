@@ -12,17 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cloudflare/cloudflared/config"
+	"github.com/cloudflare/cloudflared/ingress"
 )
 
 func TestUnixSocketOrigin(t *testing.T) {
 	file, err := os.CreateTemp("", "unix.sock")
 	require.NoError(t, err)
-	os.Remove(file.Name()) // remove the file since binding the socket expects to create it
+	require.NoError(t, file.Close())
+	require.NoError(t, os.Remove(file.Name()))
 
 	l, err := net.Listen("unix", file.Name())
 	require.NoError(t, err)
-	defer l.Close()
-	defer os.Remove(file.Name())
+	defer func() { _ = l.Close() }()
 
 	api := &httptest.Server{
 		Listener: l,
@@ -41,6 +42,11 @@ func TestUnixSocketOrigin(t *testing.T) {
 			Service:  "http_status:404",
 		},
 	}
+	runIngressTestScenarios(t, unvalidatedIngress, []MultipleIngressTest{{url: "http://unix.example.com", expectedError: ingress.ErrNonZTOriginBlocked}})
+
+	origin := serveZTHTTP(t, "api", mockAPI{})
+	t.Cleanup(ingress.SetZTFabricDialerForTest(origin.Dial))
+	unvalidatedIngress[0].Service = "zt://api"
 
 	tests := []MultipleIngressTest{
 		{

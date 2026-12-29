@@ -1,7 +1,10 @@
 package v3_test
 
 import (
+	"crypto/tls"
 	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -16,6 +19,7 @@ import (
 
 	cfdflow "github.com/cloudflare/cloudflared/flow"
 	"github.com/cloudflare/cloudflared/ingress"
+	dmztest "github.com/cloudflare/cloudflared/internal/test"
 	v3 "github.com/cloudflare/cloudflared/quic/v3"
 )
 
@@ -27,7 +31,14 @@ var (
 	})
 )
 
+type registrationDialer func(netip.AddrPort) (net.Conn, error)
+
+func (d registrationDialer) DialUDP(dest netip.AddrPort) (net.Conn, error) {
+	return d(dest)
+}
+
 func TestRegisterSession(t *testing.T) {
+	t.Parallel()
 	log := zerolog.Nop()
 	originDialerService := ingress.NewOriginDialer(ingress.OriginConfig{
 		DefaultDialer:   testDefaultDialer,
@@ -43,9 +54,37 @@ func TestRegisterSession(t *testing.T) {
 		Payload:          nil,
 	}
 	session, err := manager.RegisterSession(&request, &noopEyeball{})
+	require.Nil(t, session)
+	require.ErrorIs(t, err, ingress.ErrNonZTOriginBlocked)
+	_, err = manager.GetSession(request.RequestID)
+	require.ErrorIs(t, err, v3.ErrSessionNotFound)
+
+	// Session registration only needs a connected peer. Exercise its
+	// lifecycle with an authenticated test service, never a raw IP dial.
+	origin := dmztest.NewZTEndpoint(t, "sessions")
+	verified := make(chan error, 1)
+	go func() {
+		conn, err := origin.Accept()
+		if err != nil {
+			verified <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		verified <- conn.(*tls.Conn).HandshakeContext(t.Context())
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	dialer := registrationDialer(func(dest netip.AddrPort) (net.Conn, error) {
+		if dest != request.Dest {
+			return nil, ingress.ErrNonZTOriginBlocked
+		}
+		return origin.Dial(t.Context(), "sessions")
+	})
+	manager = v3.NewSessionManager(&noopMetrics{}, &log, dialer, cfdflow.NewLimiter(0))
+	session, err = manager.RegisterSession(&request, &noopEyeball{})
 	if err != nil {
 		t.Fatalf("register session should've succeeded: %v", err)
 	}
+	require.NoError(t, <-verified)
 	if request.RequestID != session.ID() {
 		t.Fatalf("session id doesn't match: %v != %v", request.RequestID, session.ID())
 	}

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -109,7 +108,7 @@ func TestHTTPServiceHostHeaderOverride(t *testing.T) {
 		HTTPHostHeader: t.Name(),
 	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, r.Host, t.Name())
+		assert.Equal(t, t.Name(), r.Host)
 		if websocket.IsWebSocketUpgrade(r) {
 			respHeaders := websocket.NewResponseHeader(r)
 			for k, v := range respHeaders {
@@ -119,70 +118,37 @@ func TestHTTPServiceHostHeaderOverride(t *testing.T) {
 			return
 		}
 		// return the X-Forwarded-Host header for assertions
-		// as the httptest Server URL isn't available here yet
-		w.Write([]byte(r.Header.Get("X-Forwarded-Host")))
+		_, _ = w.Write([]byte(r.Header.Get("X-Forwarded-Host")))
 	}
-	origin := httptest.NewServer(http.HandlerFunc(handler))
-	defer origin.Close()
-
-	originURL, err := url.Parse(origin.URL)
+	service := startPQOrigin(t, cfg, handler)
+	req := httptestRequest("api.hanzo.ai", "/")
+	resp, err := service.RoundTrip(req)
 	require.NoError(t, err)
-
-	httpService := &httpService{
-		url: originURL,
-	}
-	shutdownC := make(chan struct{})
-	require.NoError(t, httpService.start(TestLogger, shutdownC, cfg))
-
-	req, err := http.NewRequest(http.MethodGet, originURL.String(), nil)
-	require.NoError(t, err)
-
-	resp, err := httpService.RoundTrip(req)
-	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-
-	respBody, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
-	require.Equal(t, respBody, []byte(originURL.Host))
+	require.Equal(t, "api.hanzo.ai", string(body))
 }
 
-// TestHTTPServiceUsesIngressRuleScheme makes sure httpService uses scheme defined in ingress rule and not by eyeball request
+// The origin scheme comes from the authenticated ingress rule, independently
+// of both the visitor's scheme and the forwarded protocol header.
 func TestHTTPServiceUsesIngressRuleScheme(t *testing.T) {
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		require.NotNil(t, r.TLS)
-		// Echo the X-Forwarded-Proto header for assertions
-		w.Write([]byte(r.Header.Get("X-Forwarded-Proto")))
-	}
-	origin := httptest.NewTLSServer(http.HandlerFunc(handler))
-	defer origin.Close()
-
-	originURL, err := url.Parse(origin.URL)
-	require.NoError(t, err)
-	require.Equal(t, "https", originURL.Scheme)
-
-	cfg := OriginRequestConfig{
-		NoTLSVerify: true,
-	}
-	httpService := &httpService{
-		url: originURL,
-	}
-	shutdownC := make(chan struct{})
-	require.NoError(t, httpService.start(TestLogger, shutdownC, cfg))
-
-	// Tunnel uses scheme defined in the service field of the ingress rule, independent of the X-Forwarded-Proto header
-	protos := []string{"https", "http", "dne"}
-	for _, p := range protos {
-		req, err := http.NewRequest(http.MethodGet, originURL.String(), nil)
-		require.NoError(t, err)
-		req.Header.Add("X-Forwarded-Proto", p)
-
-		resp, err := httpService.RoundTrip(req)
+	service := startPQOrigin(t, OriginRequestConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.Header.Get("X-Forwarded-Proto")))
+	})
+	for _, p := range []string{"https", "http", "dne"} {
+		req := httptestRequest("api.hanzo.ai", "/")
+		req.Header.Set("X-Forwarded-Proto", p)
+		resp, err := service.RoundTrip(req)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
-
-		respBody, err := io.ReadAll(resp.Body)
+		require.NotNil(t, resp.TLS)
+		require.Equal(t, "https", resp.Request.URL.Scheme)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
 		require.NoError(t, err)
-		require.Equal(t, respBody, []byte(p))
+		require.Equal(t, p, string(body))
 	}
 }
 

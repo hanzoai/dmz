@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +35,7 @@ import (
 	"github.com/cloudflare/cloudflared/connection"
 	"github.com/cloudflare/cloudflared/hello"
 	"github.com/cloudflare/cloudflared/ingress"
+	dmztest "github.com/cloudflare/cloudflared/internal/test"
 	"github.com/cloudflare/cloudflared/quicktunnelauth"
 	"github.com/cloudflare/cloudflared/tracing"
 	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
@@ -225,7 +228,7 @@ func TestHTTPRequestAuthorizerRunsBeforeIngressSelection(t *testing.T) {
 // HTTP/2 ServeHTTP and QUIC dispatchRequest both route HTTP and WebSocket
 // traffic through ProxyHTTP, so this table exercises their shared boundary.
 func TestQuickTunnelAuthorizationBeforeOriginSelection(t *testing.T) {
-	t.Parallel()
+	// Serial because each case installs its own test fabric dialer.
 
 	const stateCookieName = "__Secure-cloudflared-qt-auth-state-test"
 	tests := []struct {
@@ -288,10 +291,8 @@ func TestQuickTunnelAuthorizationBeforeOriginSelection(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
 			originRequestHeaders := make(chan http.Header, 1)
-			originServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			originServer := serveZTHTTP(t, "ingress", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				originRequestHeaders <- r.Header.Clone()
 				w.Header().Set("Cache-Control", "public")
 				w.Header().Set("Referrer-Policy", "unsafe-url")
@@ -300,12 +301,12 @@ func TestQuickTunnelAuthorizationBeforeOriginSelection(t *testing.T) {
 				w.Header().Add("Set-Cookie", "origin-session=origin-value; Path=/; Secure; HttpOnly; SameSite=Lax")
 				w.WriteHeader(http.StatusNoContent)
 			}))
-			t.Cleanup(originServer.Close)
+			t.Cleanup(ingress.SetZTFabricDialerForTest(originServer.Dial))
 
 			log := zerolog.Nop()
 			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
-			ingressRules := createSingleIngressConfig(t, originServer.URL)
+			ingressRules := createSingleIngressConfig(t, "zt://ingress")
 			require.NoError(t, ingressRules.StartOrigins(&log, ctx.Done()))
 
 			var authorizer connection.HTTPRequestAuthorizer
@@ -438,14 +439,30 @@ func newTestQuickTunnelAuthorization(
 
 func TestProxySingleOrigin(t *testing.T) {
 	log := zerolog.Nop()
+	t.Run("built in loopback is refused", func(t *testing.T) {
+		flags := flag.NewFlagSet(t.Name(), flag.PanicOnError)
+		flags.Bool("hello-world", true, "")
+		cliCtx := cli.NewContext(cli.NewApp(), flags, nil)
+		require.NoError(t, cliCtx.Set("hello-world", "true"))
+		rules, err := ingress.ParseIngressFromConfigAndCLI(&config.Configuration{}, cliCtx, &log)
+		require.NoError(t, err)
+		require.NoError(t, rules.StartOrigins(&log, t.Context().Done()))
+		proxy := NewOriginProxy(rules, nil, testTags, cfdflow.NewLimiter(0), &log)
+		r := httptest.NewRequest(http.MethodGet, "https://hello.example.com/", nil)
+		err = proxy.ProxyHTTP(newMockHTTPRespWriter(), tracing.NewTracedHTTPRequest(r, 0, &log), false)
+		require.ErrorIs(t, err, ingress.ErrNonZTOriginBlocked)
+	})
+
+	origin := serveZTHello(t)
+	t.Cleanup(ingress.SetZTFabricDialerForTest(origin.Dial))
 
 	ctx, cancel := context.WithCancel(t.Context())
 
 	flagSet := flag.NewFlagSet(t.Name(), flag.PanicOnError)
-	flagSet.Bool("hello-world", true, "")
+	flagSet.String("url", "", "")
 
 	cliCtx := cli.NewContext(cli.NewApp(), flagSet, nil)
-	err := cliCtx.Set("hello-world", "true")
+	err := cliCtx.Set("url", "zt://hello")
 	require.NoError(t, err)
 
 	ingressRule, err := ingress.ParseIngressFromConfigAndCLI(&config.Configuration{}, cliCtx, &log)
@@ -546,11 +563,12 @@ func testProxyHTTP(proxy connection.OriginProxy) func(t *testing.T) {
 func testProxyWebsocket(proxy connection.OriginProxy) func(t *testing.T) {
 	return func(t *testing.T) {
 		// WSRoute is a websocket echo handler
-		const testTimeout = 5 * time.Second * 1000
+		const testTimeout = 5 * time.Second
 		ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 		defer cancel()
 		readPipe, writePipe := io.Pipe()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://localhost:8080%s", hello.WSRoute), readPipe)
+		require.NoError(t, err)
 		req.Header.Set("Sec-Websocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 		req.Header.Set("Connection", "Upgrade")
 		req.Header.Set("Upgrade", "websocket")
@@ -561,10 +579,12 @@ func testProxyWebsocket(proxy connection.OriginProxy) func(t *testing.T) {
 		errGroup, ctx := errgroup.WithContext(ctx)
 		errGroup.Go(func() error {
 			log := zerolog.Nop()
-			err = proxy.ProxyHTTP(responseWriter, tracing.NewTracedHTTPRequest(req, 0, &log), true)
-			require.NoError(t, err)
-
-			require.Equal(t, http.StatusSwitchingProtocols, responseWriter.Code)
+			if err := proxy.ProxyHTTP(responseWriter, tracing.NewTracedHTTPRequest(req, 0, &log), true); err != nil {
+				_ = readPipe.CloseWithError(err)
+				_ = responseWriter.Close()
+				return err
+			}
+			assert.Equal(t, http.StatusSwitchingProtocols, responseWriter.Code)
 			return nil
 		})
 
@@ -603,7 +623,7 @@ func testProxyWebsocket(proxy connection.OriginProxy) func(t *testing.T) {
 		_ = responseWriter.Close()
 
 		close(finished)
-		_ = errGroup.Wait()
+		require.NoError(t, errGroup.Wait())
 	}
 }
 
@@ -656,17 +676,23 @@ func TestProxySSEAllData(t *testing.T) {
 }
 
 func TestProxyMultipleOrigins(t *testing.T) {
-	api := httptest.NewServer(mockAPI{})
-	defer api.Close()
+	api := serveZTHTTP(t, "api", mockAPI{})
+	helloOrigin := serveZTHello(t)
+	t.Cleanup(ingress.SetZTFabricDialerForTest(func(ctx context.Context, name string) (net.Conn, error) {
+		if name == "api" {
+			return api.Dial(ctx, name)
+		}
+		return helloOrigin.Dial(ctx, name)
+	}))
 
 	unvalidatedIngress := []config.UnvalidatedIngressRule{
 		{
 			Hostname: "api.example.com",
-			Service:  api.URL,
+			Service:  "zt://api",
 		},
 		{
 			Hostname: "hello.example.com",
-			Service:  "hello-world",
+			Service:  "zt://hello",
 		},
 		{
 			Hostname: "health.example.com",
@@ -711,6 +737,7 @@ type MultipleIngressTest struct {
 	url            string
 	expectedStatus int
 	expectedBody   []byte
+	expectedError  error
 }
 
 func runIngressTestScenarios(t *testing.T, unvalidatedIngress []config.UnvalidatedIngressRule, tests []MultipleIngressTest) {
@@ -738,6 +765,10 @@ func runIngressTestScenarios(t *testing.T, unvalidatedIngress []config.Unvalidat
 		require.NoError(t, err)
 
 		err = proxy.ProxyHTTP(responseWriter, tracing.NewTracedHTTPRequest(req, 0, &log), false)
+		if test.expectedError != nil {
+			require.ErrorIs(t, err, test.expectedError)
+			continue
+		}
 		require.NoError(t, err)
 
 		assert.Equal(t, test.expectedStatus, responseWriter.Code)
@@ -1042,13 +1073,13 @@ func TestConnections(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
+			ln := dmztest.NewZTEndpoint(t, "echo")
+			t.Cleanup(ingress.SetZTFabricDialerForTest(ln.Dial))
 			// Starts origin service
 			test.args.originService(t, ln)
 
-			ingressRule := createSingleIngressConfig(t, test.args.ingressServiceScheme+ln.Addr().String())
-			_ = ingressRule.StartOrigins(&log, ctx.Done())
+			ingressRule := createSingleIngressConfig(t, test.args.ingressServiceScheme+"echo.zt:8787")
+			require.NoError(t, ingressRule.StartOrigins(&log, ctx.Done()))
 
 			// Mock flow limiter
 			ctrl := gomock.NewController(t)
@@ -1057,7 +1088,7 @@ func TestConnections(t *testing.T) {
 			flowLimiter.EXPECT().Acquire("tcp").AnyTimes().Return(test.args.flowLimiterResponse)
 			flowLimiter.EXPECT().Release().AnyTimes()
 
-			proxy := NewOriginProxy(ingressRule, originDialer, testTags, flowLimiter, &log)
+			proxy := NewOriginProxy(ingressRule, streamTestDialer{originDialer, ln}, testTags, flowLimiter, &log)
 
 			dest := ln.Addr().String()
 			req, err := http.NewRequest(
@@ -1078,6 +1109,9 @@ func TestConnections(t *testing.T) {
 				}()
 			}
 			if test.args.connectionType == connection.TypeTCP {
+				raw, rawErr := originDialer.DialTCP(ctx, netip.MustParseAddrPort(dest))
+				require.Nil(t, raw)
+				require.ErrorIs(t, rawErr, ingress.ErrNonZTOriginBlocked)
 				rwa := connection.NewHTTPResponseReadWriterAcker(respWriter, respWriter.(http.Flusher), req)
 				err = proxy.ProxyTCP(ctx, rwa, &connection.TCPRequest{Dest: dest})
 			} else {
@@ -1301,7 +1335,10 @@ func runEchoTCPService(t *testing.T, l net.Listener) {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
-				panic(err)
+				if !errors.Is(err, net.ErrClosed) {
+					t.Errorf("test echo listener: %v", err)
+				}
+				return
 			}
 			defer func() { _ = conn.Close() }()
 
@@ -1367,8 +1404,8 @@ func runEchoWSService(t *testing.T, l net.Listener, closeAfterEcho bool) {
 
 	go func() {
 		err := server.Serve(l)
-		if err != nil {
-			panic(err)
+		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("test websocket server: %v", err)
 		}
 	}()
 }

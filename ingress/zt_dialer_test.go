@@ -6,14 +6,9 @@ package ingress
 import (
 	"bufio"
 	"context"
-	"crypto/mldsa"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -32,51 +27,8 @@ import (
 	zaphttp "zap-proto.io/http"
 
 	"github.com/cloudflare/cloudflared/config"
+	dmztest "github.com/cloudflare/cloudflared/internal/test"
 )
-
-func genPurePQTestPKI(t *testing.T, dnsNames ...string) (caPool *x509.CertPool, serverCert, clientCert tls.Certificate) {
-	t.Helper()
-	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	require.NoError(t, err)
-	caTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "hanzo-dmz-test-pq-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
-	require.NoError(t, err)
-	caCert, err := x509.ParseCertificate(caDER)
-	require.NoError(t, err)
-	caPool = x509.NewCertPool()
-	caPool.AddCert(caCert)
-
-	signLeaf := func(serial int64, cn string, names []string, eku x509.ExtKeyUsage) tls.Certificate {
-		k, genErr := mldsa.GenerateKey(mldsa.MLDSA65())
-		require.NoError(t, genErr)
-		tmpl := &x509.Certificate{
-			SerialNumber: big.NewInt(serial),
-			Subject:      pkix.Name{CommonName: cn},
-			NotBefore:    time.Now().Add(-time.Hour),
-			NotAfter:     time.Now().Add(time.Hour),
-			KeyUsage:     x509.KeyUsageDigitalSignature,
-			ExtKeyUsage:  []x509.ExtKeyUsage{eku},
-			DNSNames:     names,
-		}
-		der, createErr := x509.CreateCertificate(rand.Reader, tmpl, caCert, k.Public(), caKey)
-		require.NoError(t, createErr)
-		leaf, parseErr := x509.ParseCertificate(der)
-		require.NoError(t, parseErr)
-		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k, Leaf: leaf}
-	}
-
-	serverCert = signLeaf(2, hzfabric.MeshInternalSNI, append([]string{hzfabric.MeshInternalSNI}, dnsNames...), x509.ExtKeyUsageServerAuth)
-	clientCert = signLeaf(3, hzfabric.MeshInternalSNI, []string{hzfabric.MeshInternalSNI}, x509.ExtKeyUsageClientAuth)
-	return caPool, serverCert, clientCert
-}
 
 type pipeListener struct {
 	ch     chan net.Conn
@@ -333,7 +285,7 @@ func TestCloudflaredIngressUnconditionalZTOnly(t *testing.T) {
 }
 
 func TestPurePQZAPOriginEndToEnd(t *testing.T) {
-	caPool, serverCert, clientCert := genPurePQTestPKI(t, "ingress.zt")
+	caPool, serverCert, clientCert := dmztest.PurePQTestPKI(t, "ingress.zt")
 	serverTLS := zaptransport.PurePQTLSConfig(&tls.Config{
 		Certificates: []tls.Certificate{serverCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -414,7 +366,7 @@ func TestPurePQZAPOriginEndToEnd(t *testing.T) {
 }
 
 func TestZAPOriginReusesPooledPurePQConnection(t *testing.T) {
-	caPool, serverCert, clientCert := genPurePQTestPKI(t, "ingress.zt")
+	caPool, serverCert, clientCert := dmztest.PurePQTestPKI(t, "ingress.zt")
 	serverTLS := zaptransport.PurePQTLSConfig(&tls.Config{
 		Certificates: []tls.Certificate{serverCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,

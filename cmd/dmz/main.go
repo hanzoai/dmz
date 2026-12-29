@@ -42,6 +42,14 @@ func main() {
 	drivers.CloudflareRunner = runCloudflareCLI
 
 	args := os.Args[1:]
+	// The deployed "tunnel ... run" CLI and "dmz run" must bootstrap the
+	// same fabric identity before either starts accepting public traffic.
+	if len(args) > 0 && (args[0] == "run" || args[0] == "tunnel") {
+		if err := drivers.ConfigureIAMBootstrap(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "run":

@@ -380,9 +380,14 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 		httpTransport.TLSClientConfig.ServerName = cfg.OriginServerName
 	}
 
-	if hs, ok := service.(*httpService); ok && hs.url != nil && (hs.url.Scheme == "zt+https" || (hs.url.Scheme == "https" && func() bool { _, ok := ResolveZTTarget(hs.url.String()); return ok }())) {
-		if pqCfg, pqErr := BuildPurePQTLSConfig(httpTransport.TLSClientConfig, hs.url.Hostname()); pqErr == nil {
-			httpTransport.TLSClientConfig = pqCfg
+	if hs, ok := service.(*httpService); ok && hs.url != nil {
+		// Follow the same HTTPS/WSS mapping as RoundTrip. Non-ZT origins
+		// remain blocked by ZTDialer, including legacy config entries.
+		if target, targetErr := NormalizeZTOriginURL(hs.url); targetErr == nil && target.Scheme == "https" {
+			httpTransport.TLSClientConfig, err = BuildPurePQTLSConfig(httpTransport.TLSClientConfig, hs.url.Hostname())
+			if err != nil {
+				return nil, fmt.Errorf("dmz: configure Pure-PQ origin TLS: %w", err)
+			}
 		}
 	}
 

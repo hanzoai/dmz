@@ -45,7 +45,12 @@ func NewZTOriginHandler(originURL string, pqTLS *tls.Config) (http.Handler, erro
 			IdleConnTimeout:     90 * time.Second,
 			TLSHandshakeTimeout: 10 * time.Second,
 		}
-		if pqTLS != nil {
+		if target.Scheme == "https" {
+			tr.TLSClientConfig, err = BuildPurePQTLSConfig(pqTLS, u.Hostname())
+			if err != nil {
+				return nil, fmt.Errorf("dmz: configure Pure-PQ origin TLS: %w", err)
+			}
+		} else if pqTLS != nil {
 			tr.TLSClientConfig = zaptransport.PurePQTLSConfig(pqTLS)
 		}
 		rt = withIngressDrain(u, tr)

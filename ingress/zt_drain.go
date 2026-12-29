@@ -19,6 +19,12 @@ const ingressMaxAge = 10 * time.Second
 var ingressPoolID atomic.Uint64
 
 type ingressTransport struct {
+	ingressPool
+	statusOnce sync.Once
+	status     *statusTransport
+}
+
+type ingressPool struct {
 	mu      sync.Mutex
 	current *http.Transport
 	expires time.Time
@@ -39,10 +45,25 @@ func withIngressDrain(origin *url.URL, tr *http.Transport) http.RoundTripper {
 	if tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout > age {
 		tr.IdleConnTimeout = age
 	}
-	return &ingressTransport{current: tr, age: age}
+	return &ingressTransport{ingressPool: ingressPool{current: tr, age: age}}
 }
 
 func (t *ingressTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !isStatusRead(req) {
+		return t.ingressPool.RoundTrip(req)
+	}
+	// Every public Host on a rule shares the same ingress.zt pool key.
+	// Keep a healthy status circuit available while other hosts are busy.
+	t.statusOnce.Do(func() {
+		t.mu.Lock()
+		tr := t.current.Clone()
+		t.mu.Unlock()
+		t.status = newStatusTransport(tr, t.age)
+	})
+	return t.status.RoundTrip(req)
+}
+
+func (t *ingressPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.mu.Lock()
 	now := time.Now()
 	if t.expires.IsZero() {

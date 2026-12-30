@@ -14,11 +14,12 @@ test:
     run: |
       set -eu
       . .ci/dmz-go-env.sh
-      go vet ./ingress/... ./drivers/... ./validation/... ./orchestration/... ./cmd/dmz/...
+      go vet ./ingress/... ./drivers/... ./validation/... ./orchestration/... ./cmd/dmz/... ./metrics
   - name: go-race
     run: |
       set -eu
       . .ci/dmz-go-env.sh
+      go test -mod=readonly -race -count=1 -run "^TestReadiness" ./metrics ./cmd/dmz
       go test -race -count=1 ./drivers/... ./validation/... ./orchestration/... ./ingress/middleware/... ./ingress/origins/...
       go test -race -count=1 -run "TestResolveZTTarget|TestZTDialerUnconditionalFailClosed|TestCloudflaredIngressUnconditionalZTOnly|TestPurePQZAPOriginEndToEnd|TestZTIngress|TestZTOrigin|TestZAPOriginReusesPooledPurePQConnection|TestBuildPurePQTLSConfigCachesAssetsAndEnforcesTLS13" ./ingress
   - name: dmz-smoke

@@ -42,9 +42,8 @@ func main() {
 	drivers.CloudflareRunner = runCloudflareCLI
 
 	args := os.Args[1:]
-	// The deployed "tunnel ... run" CLI and "dmz run" must bootstrap the
-	// same fabric identity before either starts accepting public traffic.
-	if len(args) > 0 && (args[0] == "run" || args[0] == "tunnel") {
+	// Check the same fabric identity that serves public traffic.
+	if len(args) > 0 && (args[0] == "run" || args[0] == "tunnel" || (args[0] == "check" && len(args) == 1)) {
 		if err := drivers.ConfigureIAMBootstrap(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -52,6 +51,13 @@ func main() {
 	}
 	if len(args) > 0 {
 		switch args[0] {
+		case "check":
+			if len(args) != 1 || !checkOrigin(context.Background(), os.Getenv("DMZ_ORIGIN")) {
+				fmt.Fprintln(os.Stderr, "dmz: origin check failed")
+				os.Exit(1)
+			}
+			fmt.Println(`{"originReady":true}`)
+			return
 		case "run":
 			if err := runDMZCommand(args[1:]); err != nil {
 				fmt.Fprintf(os.Stderr, "dmz: %v\n", err)

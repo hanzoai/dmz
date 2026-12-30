@@ -362,17 +362,16 @@ func newHTTPTransport(service OriginService, cfg OriginRequestConfig, log *zerol
 	if maxIdle <= 0 {
 		maxIdle = defaultKeepAliveConnections
 	}
+	// The fabric dialer must receive the selected service, never an HTTP proxy.
 	httpTransport := http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
 		MaxIdleConns:          maxIdle,
 		MaxIdleConnsPerHost:   maxIdle,
 		IdleConnTimeout:       cfg.KeepAliveTimeout.Duration,
 		TLSHandshakeTimeout:   cfg.TLSTimeout.Duration,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			RootCAs:            originCertPool,
-			InsecureSkipVerify: cfg.NoTLSVerify,
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    originCertPool,
 		},
 		ForceAttemptHTTP2: cfg.Http2Origin,
 	}

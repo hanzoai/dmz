@@ -89,8 +89,10 @@ func startPQOrigin(t *testing.T, cfg OriginRequestConfig, handler http.HandlerFu
 
 func TestZTOriginHTTPTransportRequiresPurePQ(t *testing.T) {
 	log := zerolog.Nop()
-	transport, err := newHTTPTransport(&httpService{}, OriginRequestConfig{}, &log)
+	transport, err := newHTTPTransport(&httpService{}, OriginRequestConfig{NoTLSVerify: true}, &log)
 	require.NoError(t, err)
+	require.Nil(t, transport.Proxy)
+	require.False(t, transport.TLSClientConfig.InsecureSkipVerify)
 	require.Equal(t, uint16(tls.VersionTLS13), transport.TLSClientConfig.MinVersion)
 	for _, scheme := range []string{"http", "https"} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, scheme+"://127.0.0.1:443/", nil)

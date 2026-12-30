@@ -18,6 +18,19 @@ The connection does not use a proxy or ZT session. It cannot forward tunnel
 requests, follow redirects, or switch to a public or plaintext endpoint.
 Every tunnel origin still requires ZT.
 
+## Origin checks
+
+With `DMZ_ORIGIN=zt://ingress`, `dmz check` uses the same IAM bootstrap as
+`dmz run` and verifies the API readiness response over the fabric before
+tunnel registration. It exits after one check and needs no tunnel credential.
+
+On a running tunnel, `GET /ready?origin=1` checks the current ingress rules
+with a three-second deadline. Success requires a connected tunnel and an
+HTTP 200 JSON response from `api.hanzo.ai/readyz` with `status` equal to
+`ok`. The check returns 503 on failure or while another check is in progress.
+Use plain `/ready` for tunnel liveness so an origin outage cannot trigger
+a tunnel restart.
+
 ## Rollout
 
 1. Check that the Cloud Service selects ready pods on TCP 9653 and the DMZ

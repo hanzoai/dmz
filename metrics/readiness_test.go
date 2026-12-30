@@ -36,7 +36,7 @@ func mockRequest(t *testing.T, readyServer *metrics.ReadyServer) (int, uint) {
 func TestReadinessEventHandling(t *testing.T) {
 	nopLogger := zerolog.Nop()
 	tracker := tunnelstate.NewConnTracker(&nopLogger)
-	rs := metrics.NewReadyServer(uuid.Nil, tracker)
+	rs := metrics.NewReadyServer(uuid.Nil, tracker, nil)
 
 	// start not ok
 	code, readyConnections := mockRequest(t, rs)

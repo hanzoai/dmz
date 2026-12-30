@@ -21,9 +21,57 @@ import (
 )
 
 const (
-	defaultZTDialTimeout = 15 * time.Second
-	pqTLSCacheTTL        = 30 * time.Second
+	defaultZTDialTimeout     = 8 * time.Second
+	pqTLSCacheTTL            = 30 * time.Second
+	fabricUnhealthyThreshold = 3
 )
+
+var (
+	fabricHealthMu       sync.RWMutex
+	fabricConsecFailures int
+	fabricLastErr        string
+)
+
+func recordFabricDialOutcome(callerCtx context.Context, err error) {
+	if err == nil {
+		fabricHealthMu.Lock()
+		fabricConsecFailures = 0
+		fabricLastErr = ""
+		fabricHealthMu.Unlock()
+		return
+	}
+	// Caller-aborted requests do not indicate an unhealthy ZT fabric.
+	if errors.Is(err, context.Canceled) && callerCtx.Err() != nil {
+		return
+	}
+	fabricHealthMu.Lock()
+	fabricConsecFailures++
+	fabricLastErr = err.Error()
+	fabricHealthMu.Unlock()
+}
+
+// FabricHealthy reports whether the ZT fabric origin dialer is healthy enough to
+// serve public traffic. After consecutive fabric dial/authentication failures
+// without a succeeding dial, it returns false so /ready fails with HTTP 503 and
+// Kubernetes stops routing or recycles an unauthenticated DMZ replica.
+func FabricHealthy() (bool, string) {
+	fabricHealthMu.RLock()
+	failures := fabricConsecFailures
+	lastErr := fabricLastErr
+	fabricHealthMu.RUnlock()
+	if failures >= fabricUnhealthyThreshold {
+		return false, lastErr
+	}
+	return true, ""
+}
+
+// ResetFabricHealthForTest clears recorded fabric dial health state between tests.
+func ResetFabricHealthForTest() {
+	fabricHealthMu.Lock()
+	fabricConsecFailures = 0
+	fabricLastErr = ""
+	fabricHealthMu.Unlock()
+}
 
 type pqTLSCacheEntry struct {
 	loadedAt time.Time
@@ -218,7 +266,9 @@ func (d *ZTDialer) DialContext(ctx context.Context, network, addr string) (net.C
 		dialCtx, cancel = context.WithTimeout(ctx, d.Timeout)
 		defer cancel()
 	}
-	return currentFabricDial()(dialCtx, svc)
+	conn, err := currentFabricDial()(dialCtx, svc)
+	recordFabricDialOutcome(ctx, err)
+	return conn, err
 }
 
 // DialPurePQContext dials over hanzo.ai/fabric and wraps the stream in

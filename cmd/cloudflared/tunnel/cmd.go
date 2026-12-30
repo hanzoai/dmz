@@ -484,6 +484,7 @@ func StartServer(
 		}
 
 		readinessServer := metrics.NewReadyServer(connectorID, tracker)
+		readinessServer.SetFabricHealthCheck(ingress.FabricHealthy)
 		cliFlags := nonSecretCliFlags(log, c, nonSecretFlagsList)
 		diagnosticHandler := diagnostic.NewDiagnosticHandler(
 			log,

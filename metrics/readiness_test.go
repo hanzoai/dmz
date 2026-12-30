@@ -104,3 +104,43 @@ func TestReadinessEventHandling(t *testing.T) {
 	assert.NotEqualValues(t, http.StatusOK, code)
 	assert.Zero(t, readyConnections)
 }
+
+func TestReadinessFailsWhenFabricUnhealthy(t *testing.T) {
+	nopLogger := zerolog.Nop()
+	tracker := tunnelstate.NewConnTracker(&nopLogger)
+	rs := metrics.NewReadyServer(uuid.Nil, tracker)
+
+	healthy := false
+	rs.SetFabricHealthCheck(func() (bool, string) {
+		if !healthy {
+			return false, "fabric: waiting for the controller: context deadline exceeded"
+		}
+		return true, ""
+	})
+
+	tracker.OnTunnelEvent(connection.Event{
+		Index:     1,
+		EventType: connection.Connected,
+	})
+
+	rec := httptest.NewRecorder()
+	rs.ServeHTTP(rec, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	var resp struct {
+		Status           int    `json:"status"`
+		ReadyConnections uint   `json:"readyConnections"`
+		FabricReady      bool   `json:"fabricReady"`
+		FabricError      string `json:"fabricError"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Status)
+	assert.EqualValues(t, 1, resp.ReadyConnections)
+	assert.False(t, resp.FabricReady)
+	assert.Contains(t, resp.FabricError, "waiting for the controller")
+
+	healthy = true
+	rec = httptest.NewRecorder()
+	rs.ServeHTTP(rec, nil)
+	assert.Equal(t, http.StatusOK, rec.Code)
+}

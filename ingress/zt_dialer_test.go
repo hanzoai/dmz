@@ -504,3 +504,68 @@ func TestZTOriginPoolAllowsConcurrentReuse(t *testing.T) {
 	require.Equal(t, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
 	require.Positive(t, tr.IdleConnTimeout)
 }
+
+func TestFabricHealthMarksUnhealthyAfterConsecutiveFailuresAndRecovers(t *testing.T) {
+	ResetFabricHealthForTest()
+	defer ResetFabricHealthForTest()
+
+	var failErr error = errors.New("fabric: waiting for the controller: context deadline exceeded")
+	restore := SetZTFabricDialerForTest(func(_ context.Context, _ string) (net.Conn, error) {
+		if failErr != nil {
+			return nil, failErr
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	})
+	defer restore()
+
+	dialer := &ZTDialer{Timeout: time.Second}
+
+	ok, _ := FabricHealthy()
+	assert.True(t, ok)
+
+	// Two failures stay below threshold.
+	for i := 0; i < fabricUnhealthyThreshold-1; i++ {
+		_, err := dialer.DialContext(context.Background(), "tcp", "ingress.zt:8787")
+		require.Error(t, err)
+		ok, _ = FabricHealthy()
+		assert.True(t, ok)
+	}
+
+	// Third consecutive failure trips fabric readiness.
+	_, err := dialer.DialContext(context.Background(), "tcp", "ingress.zt:8787")
+	require.Error(t, err)
+	ok, reason := FabricHealthy()
+	assert.False(t, ok)
+	assert.Contains(t, reason, "waiting for the controller")
+
+	// First successful dial immediately restores readiness.
+	failErr = nil
+	conn, err := dialer.DialContext(context.Background(), "tcp", "ingress.zt:8787")
+	require.NoError(t, err)
+	_ = conn.Close()
+	ok, reason = FabricHealthy()
+	assert.True(t, ok)
+	assert.Empty(t, reason)
+}
+
+func TestFabricHealthIgnoresCallerCanceledContext(t *testing.T) {
+	ResetFabricHealthForTest()
+	defer ResetFabricHealthForTest()
+
+	restore := SetZTFabricDialerForTest(func(ctx context.Context, _ string) (net.Conn, error) {
+		return nil, ctx.Err()
+	})
+	defer restore()
+
+	dialer := &ZTDialer{Timeout: time.Second}
+	for i := 0; i < fabricUnhealthyThreshold+2; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := dialer.DialContext(ctx, "tcp", "ingress.zt:8787")
+		require.ErrorIs(t, err, context.Canceled)
+	}
+	ok, _ := FabricHealthy()
+	assert.True(t, ok, "caller-canceled contexts must not poison fabric readiness")
+}

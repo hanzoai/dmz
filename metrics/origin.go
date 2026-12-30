@@ -15,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/cloudflare/cloudflared/connection"
+	"github.com/cloudflare/cloudflared/ingress"
 	"github.com/cloudflare/cloudflared/tracing"
 )
 
@@ -38,7 +39,7 @@ func CheckOrigin(ctx context.Context, origin connection.OriginProxy) bool {
 	if ctx.Err() != nil || origin == nil {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.hanzo.ai/readyz", http.NoBody)
+	req, err := http.NewRequestWithContext(ingress.WithProbeDial(ctx), http.MethodGet, "https://api.hanzo.ai/readyz", http.NoBody)
 	if err != nil {
 		return false
 	}

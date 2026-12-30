@@ -36,16 +36,20 @@ func TestReadinessBeforeRegistration(t *testing.T) {
 	}()
 	t.Cleanup(func() { _ = srv.Close() })
 
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	want, _ := ctx.Deadline()
 	var attempts atomic.Int32
 	t.Cleanup(ingress.SetZTFabricDialerForTest(func(ctx context.Context, service string) (net.Conn, error) {
+		if deadline, ok := ctx.Deadline(); !ok || deadline.After(want) {
+			return nil, errors.New("lost the probe deadline")
+		}
 		if attempts.Add(1) != 1 {
 			return nil, errors.New("fabric unavailable")
 		}
 		return origin.Dial(ctx, service)
 	}))
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	for _, invalid := range []string{"", "http://ingress.zt", "zt://other", "zt://ingress/path"} {
 		if checkOrigin(ctx, invalid) {
 			t.Fatal("accepted a different origin")

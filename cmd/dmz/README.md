@@ -28,8 +28,8 @@ On a running tunnel, `GET /ready?origin=1` checks the current ingress rules
 with a three-second deadline. Success requires a connected tunnel and an
 HTTP 200 JSON response from `api.hanzo.ai/readyz` with `status` equal to
 `ok`. The check returns 503 on failure or while another check is in progress.
-Use plain `/ready` for tunnel liveness so an origin outage cannot trigger
-a tunnel restart.
+Both checks require a healthy fabric after the request. Plain `/ready`
+reports current connections and recent dial outcomes without contacting Cloud.
 
 ## Rollout
 

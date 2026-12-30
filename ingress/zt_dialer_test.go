@@ -14,17 +14,17 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp"
 	hzfabric "hanzo.ai/fabric"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 
 	"github.com/cloudflare/cloudflared/config"
 	dmztest "github.com/cloudflare/cloudflared/internal/test"
@@ -315,27 +315,23 @@ func TestPurePQZAPOriginEndToEnd(t *testing.T) {
 			negotiatedVersion = cs.Version
 
 			br := bufio.NewReader(tlsSrv)
-			reqFrame, err := readZAPFrame(br)
+			reqFrame, err := ReadZAPFrame(br)
 			if err != nil {
 				return
 			}
-			freq := fasthttp.AcquireRequest()
-			defer fasthttp.ReleaseRequest(freq)
-			if err := zaphttp.UnmarshalRequest(reqFrame, freq); err != nil {
-				return
-			}
-
-			fresp := fasthttp.AcquireResponse()
-			defer fasthttp.ReleaseResponse(fresp)
-			fresp.SetStatusCode(http.StatusOK)
-			fresp.Header.Set("X-ZAP-PurePQ", "mlkem1024-mldsa65")
-			fresp.SetBodyString("zap-ok:" + string(freq.RequestURI()))
-
-			respFrame, err := zaphttp.MarshalResponse(fresp)
+			opReq, err := DecodeNativeZAPOpRequest(reqFrame)
 			if err != nil {
 				return
 			}
-			_ = writeZAPFrame(tlsSrv, respFrame)
+			_, reqURI, _ := strings.Cut(opReq.OpID, " ")
+			respFrame := EncodeNativeZAPOpResponse(NativeZAPOpResponse{
+				Status: http.StatusOK,
+				Headers: []NativeZAPHeaderPair{
+					{Key: "X-ZAP-PurePQ", Value: "mlkem1024-mldsa65"},
+				},
+				Payload: []byte("zap-ok:" + reqURI),
+			})
+			_ = WriteZAPFrame(tlsSrv, respFrame)
 		}()
 		return clientPipe, nil
 	})
@@ -393,25 +389,20 @@ func TestZAPOriginReusesPooledPurePQConnection(t *testing.T) {
 			}
 			br := bufio.NewReader(tlsSrv)
 			for {
-				reqFrame, err := readZAPFrame(br)
+				reqFrame, err := ReadZAPFrame(br)
 				if err != nil {
 					return
 				}
-				freq := fasthttp.AcquireRequest()
-				err = zaphttp.UnmarshalRequest(reqFrame, freq)
+				opReq, err := DecodeNativeZAPOpRequest(reqFrame)
 				if err != nil {
-					fasthttp.ReleaseRequest(freq)
 					return
 				}
-				uri := string(freq.RequestURI())
-				fasthttp.ReleaseRequest(freq)
-
-				fresp := fasthttp.AcquireResponse()
-				fresp.SetStatusCode(http.StatusOK)
-				fresp.SetBodyString("ok:" + uri)
-				respFrame, err := zaphttp.MarshalResponse(fresp)
-				fasthttp.ReleaseResponse(fresp)
-				if err != nil || writeZAPFrame(tlsSrv, respFrame) != nil {
+				_, uri, _ := strings.Cut(opReq.OpID, " ")
+				respFrame := EncodeNativeZAPOpResponse(NativeZAPOpResponse{
+					Status:  http.StatusOK,
+					Payload: []byte("ok:" + uri),
+				})
+				if WriteZAPFrame(tlsSrv, respFrame) != nil {
 					return
 				}
 			}
@@ -496,6 +487,30 @@ func TestZTOriginDialBudget(t *testing.T) {
 	}
 }
 
+func TestZTOriginProbeStopsBlockedDial(t *testing.T) {
+	defer ResetFabricHealthForTest()
+	synctest.Test(t, func(t *testing.T) {
+		stopped := make(chan error, 1)
+		defer SetZTFabricDialerForTest(func(ctx context.Context, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			stopped <- ctx.Err()
+			return nil, ctx.Err()
+		})()
+		const budget = 3 * time.Second
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		d := ZTDialer{Timeout: time.Minute}
+		tr := http.Transport{DialContext: d.DialContext}
+		req := httptestRequest("ingress.zt", "/readyz").WithContext(WithProbeDial(ctx))
+		resp, err := tr.RoundTrip(req)
+		require.Nil(t, resp)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, <-stopped, context.DeadlineExceeded)
+		require.Equal(t, budget, time.Since(start))
+	})
+}
+
 func TestZTOriginPoolAllowsConcurrentReuse(t *testing.T) {
 	h, err := NewZTOriginHandler("zt://ingress", nil)
 	require.NoError(t, err)
@@ -503,4 +518,69 @@ func TestZTOriginPoolAllowsConcurrentReuse(t *testing.T) {
 	require.Greater(t, tr.MaxIdleConnsPerHost, http.DefaultMaxIdleConnsPerHost)
 	require.Equal(t, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
 	require.Positive(t, tr.IdleConnTimeout)
+}
+
+func TestFabricHealthMarksUnhealthyAfterConsecutiveFailuresAndRecovers(t *testing.T) {
+	ResetFabricHealthForTest()
+	defer ResetFabricHealthForTest()
+
+	var failErr error = errors.New("fabric: waiting for the controller: context deadline exceeded")
+	restore := SetZTFabricDialerForTest(func(_ context.Context, _ string) (net.Conn, error) {
+		if failErr != nil {
+			return nil, failErr
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	})
+	defer restore()
+
+	dialer := &ZTDialer{Timeout: time.Second}
+
+	ok, _ := FabricHealthy()
+	assert.True(t, ok)
+
+	// Two failures stay below threshold.
+	for i := 0; i < fabricUnhealthyThreshold-1; i++ {
+		_, err := dialer.DialContext(context.Background(), "tcp", "ingress.zt:8787")
+		require.Error(t, err)
+		ok, _ = FabricHealthy()
+		assert.True(t, ok)
+	}
+
+	// Third consecutive failure trips fabric readiness.
+	_, err := dialer.DialContext(context.Background(), "tcp", "ingress.zt:8787")
+	require.Error(t, err)
+	ok, reason := FabricHealthy()
+	assert.False(t, ok)
+	assert.Contains(t, reason, "waiting for the controller")
+
+	// First successful dial immediately restores readiness.
+	failErr = nil
+	conn, err := dialer.DialContext(context.Background(), "tcp", "ingress.zt:8787")
+	require.NoError(t, err)
+	_ = conn.Close()
+	ok, reason = FabricHealthy()
+	assert.True(t, ok)
+	assert.Empty(t, reason)
+}
+
+func TestFabricHealthIgnoresCallerCanceledContext(t *testing.T) {
+	ResetFabricHealthForTest()
+	defer ResetFabricHealthForTest()
+
+	restore := SetZTFabricDialerForTest(func(ctx context.Context, _ string) (net.Conn, error) {
+		return nil, ctx.Err()
+	})
+	defer restore()
+
+	dialer := &ZTDialer{Timeout: time.Second}
+	for i := 0; i < fabricUnhealthyThreshold+2; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := dialer.DialContext(ctx, "tcp", "ingress.zt:8787")
+		require.ErrorIs(t, err, context.Canceled)
+	}
+	ok, _ := FabricHealthy()
+	assert.True(t, ok, "caller-canceled contexts must not poison fabric readiness")
 }

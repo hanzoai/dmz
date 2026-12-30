@@ -30,7 +30,10 @@ func TestReadinessOrigin(t *testing.T) {
 	tracker := tunnelstate.NewConnTracker(&log)
 	var current connection.OriginProxy
 	checks := 0
-	rs := metrics.NewReadyServer(uuid.Nil, tracker, func() (connection.OriginProxy, error) {
+	fabric := true
+	rs := metrics.NewReadyServer(uuid.Nil, tracker, func() (bool, string) {
+		return fabric, ""
+	}, func() (connection.OriginProxy, error) {
 		checks++
 		if current == nil {
 			return nil, errors.New("no active proxy")
@@ -80,9 +83,12 @@ func TestReadinessOrigin(t *testing.T) {
 		{"trailing data", "application/json", `{"status":"ok"}{}`, 200, 503},
 		{"oversize", "application/json", `{"status":"ok"}` + strings.Repeat(" ", 64<<10), 200, 503},
 		{"disconnected during request", "application/json", `{"status":"ok"}`, 200, 503},
+		{"fabric failed during request", "application/json", `{"status":"ok"}`, 200, 503},
+		{"fabric recovered", "application/json", `{"status":"ok"}`, 200, 200},
 		{"healthy", "application/json; charset=utf-8", `{"status":"ok","detail":"private"}`, 200, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			fabric = tc.name != "fabric recovered"
 			calls := 0
 			rt := originFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
@@ -96,6 +102,7 @@ func TestReadinessOrigin(t *testing.T) {
 				if tc.name == "disconnected during request" {
 					tracker.OnTunnelEvent(connection.Event{Index: 1, EventType: connection.Disconnected})
 				}
+				fabric = tc.name != "fabric failed during request"
 				if tc.code == 0 {
 					return nil, errors.New("private transport failure")
 				}
@@ -112,7 +119,11 @@ func TestReadinessOrigin(t *testing.T) {
 			if tc.name == "disconnected during request" {
 				tracker.OnTunnelEvent(connection.Event{Index: 1, EventType: connection.Connected})
 			}
-			check(t, t.Context(), "/ready", 200, false)
+			passive := http.StatusOK
+			if !fabric {
+				passive = http.StatusServiceUnavailable
+			}
+			check(t, t.Context(), "/ready", passive, false)
 			if calls != 1 {
 				t.Fatalf("origin round trips = %d, want one", calls)
 			}

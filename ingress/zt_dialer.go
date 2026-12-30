@@ -21,9 +21,57 @@ import (
 )
 
 const (
-	defaultZTDialTimeout = 15 * time.Second
-	pqTLSCacheTTL        = 30 * time.Second
+	defaultZTDialTimeout     = 8 * time.Second
+	pqTLSCacheTTL            = 30 * time.Second
+	fabricUnhealthyThreshold = 3
 )
+
+var (
+	fabricHealthMu       sync.RWMutex
+	fabricConsecFailures int
+	fabricLastErr        string
+)
+
+func recordFabricDialOutcome(callerCtx context.Context, err error) {
+	if err == nil {
+		fabricHealthMu.Lock()
+		fabricConsecFailures = 0
+		fabricLastErr = ""
+		fabricHealthMu.Unlock()
+		return
+	}
+	// Caller-aborted requests do not indicate an unhealthy ZT fabric.
+	if errors.Is(err, context.Canceled) && callerCtx.Err() != nil {
+		return
+	}
+	fabricHealthMu.Lock()
+	fabricConsecFailures++
+	fabricLastErr = err.Error()
+	fabricHealthMu.Unlock()
+}
+
+// FabricHealthy reports whether the ZT fabric origin dialer is healthy enough to
+// serve public traffic. After consecutive fabric dial/authentication failures
+// without a succeeding dial, it returns false so /ready fails with HTTP 503 and
+// Kubernetes stops routing or recycles an unauthenticated DMZ replica.
+func FabricHealthy() (bool, string) {
+	fabricHealthMu.RLock()
+	failures := fabricConsecFailures
+	lastErr := fabricLastErr
+	fabricHealthMu.RUnlock()
+	if failures >= fabricUnhealthyThreshold {
+		return false, lastErr
+	}
+	return true, ""
+}
+
+// ResetFabricHealthForTest clears recorded fabric dial health state between tests.
+func ResetFabricHealthForTest() {
+	fabricHealthMu.Lock()
+	fabricConsecFailures = 0
+	fabricLastErr = ""
+	fabricHealthMu.Unlock()
+}
 
 type pqTLSCacheEntry struct {
 	loadedAt time.Time
@@ -79,6 +127,11 @@ func cachedPurePQTLSAssets(now time.Time) (*pqTLSCacheEntry, error) {
 // LAN, loopback, K8s CIDRs, non-.zt DNS, unix sockets, SOCKS, or Warp routing).
 var ErrNonZTOriginBlocked = errors.New("dmz: non-zt origin dial blocked; hanzoai/dmz dials hanzozt (zt://, zap*://, *.zt) exclusively")
 
+// ErrLegacyZAPSchemeBlocked is returned unconditionally whenever legacy ZAP-HTTP
+// (zap-http://, zap+http://) is configured instead of Pure Native Binary PQ ZAP
+// (zap+native+pq://).
+var ErrLegacyZAPSchemeBlocked = errors.New("dmz: legacy zap-http scheme blocked; use zap+native+pq://")
+
 var (
 	ztDialMu   sync.RWMutex
 	ztDialFunc = hzfabric.DialContext
@@ -113,19 +166,30 @@ func currentFabricDial() func(context.Context, string) (net.Conn, error) {
 func IsZTScheme(scheme string) bool {
 	switch strings.ToLower(strings.TrimSpace(scheme)) {
 	case "zt", "zt+http", "zt+https",
-		"zap", "zap+pq", "zap+purepq",
-		"zap+zt", "zap+pq+zt", "zap+purepq+zt":
+		"zap", "zap+pq", "zap+purepq", "zap+native", "zap+native+pq",
+		"zap+zt", "zap+pq+zt", "zap+purepq+zt", "zap+native+pq+zt":
 		return true
 	default:
 		return false
 	}
 }
 
-// IsZAPScheme reports whether scheme speaks Pure-PQ ZAP-HTTP origin framing.
+// IsLegacyZAPScheme reports whether scheme names retired ZAP-HTTP framing, which
+// is unconditionally rejected fail-closed.
+func IsLegacyZAPScheme(scheme string) bool {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "zap-http", "zap+http", "zap-http+zt", "zap+http+zt":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsZAPScheme reports whether scheme speaks Pure Native Binary PQ ZAP origin framing.
 func IsZAPScheme(scheme string) bool {
 	switch strings.ToLower(strings.TrimSpace(scheme)) {
-	case "zap", "zap+pq", "zap+purepq",
-		"zap+zt", "zap+pq+zt", "zap+purepq+zt":
+	case "zap", "zap+pq", "zap+purepq", "zap+native", "zap+native+pq",
+		"zap+zt", "zap+pq+zt", "zap+purepq+zt", "zap+native+pq+zt":
 		return true
 	default:
 		return false
@@ -150,6 +214,9 @@ func ResolveZTTarget(raw string) (string, bool) {
 	hostPort := s
 	if idx := strings.Index(s, "://"); idx >= 0 {
 		scheme := strings.ToLower(strings.TrimSpace(s[:idx]))
+		if IsLegacyZAPScheme(scheme) {
+			return "", false
+		}
 		explicitZTOrZAP = IsZTScheme(scheme)
 		hostPort = s[idx+3:]
 	}
@@ -192,6 +259,14 @@ func ResolveZTTarget(raw string) (string, bool) {
 	return "", false
 }
 
+type probeKey struct{}
+
+// WithProbeDial keeps an explicit readiness dial within its request budget.
+// net/http normally detaches the dial to let later requests reuse it.
+func WithProbeDial(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeKey{}, ctx)
+}
+
 // ZTDialer unconditionally routes *.zt / zt:// / zap*:// origin dials over
 // hanzo.ai/fabric (with optional Pure-PQ mTLS 1.3 via zap-proto.io/go/transport).
 // There is no raw-TCP/LAN fallback: non-ZT targets are always rejected fail-closed.
@@ -203,6 +278,12 @@ type ZTDialer struct {
 // DialContext dials a ZT service via hanzo.ai/fabric with zero DNS lookup.
 // Any non-ZT target is unconditionally rejected with ErrNonZTOriginBlocked.
 func (d *ZTDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if probe, ok := ctx.Value(probeKey{}).(context.Context); ok {
+		dial, cancel := context.WithCancel(probe)
+		defer cancel()
+		defer context.AfterFunc(ctx, cancel)()
+		ctx = dial
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -218,7 +299,9 @@ func (d *ZTDialer) DialContext(ctx context.Context, network, addr string) (net.C
 		dialCtx, cancel = context.WithTimeout(ctx, d.Timeout)
 		defer cancel()
 	}
-	return currentFabricDial()(dialCtx, svc)
+	conn, err := currentFabricDial()(dialCtx, svc)
+	recordFabricDialOutcome(ctx, err)
+	return conn, err
 }
 
 // DialPurePQContext dials over hanzo.ai/fabric and wraps the stream in
@@ -282,6 +365,7 @@ func BuildPurePQTLSConfig(base *tls.Config, dialHost string) (*tls.Config, error
 		}
 	}
 	cfg.MinVersion = tls.VersionTLS13
+	cfg.NextProtos = nil
 	return zaptransport.PurePQTLSConfig(cfg), nil
 }
 

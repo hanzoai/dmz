@@ -26,6 +26,7 @@ import (
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/updater"
 	"github.com/cloudflare/cloudflared/drivers"
+	"github.com/cloudflare/cloudflared/ingress"
 	"github.com/cloudflare/cloudflared/metrics"
 	"github.com/cloudflare/cloudflared/token"
 	"github.com/cloudflare/cloudflared/tracing"
@@ -39,6 +40,7 @@ var (
 
 func main() {
 	os.Setenv("QUIC_GO_DISABLE_ECN", "1")
+	ingress.InstallFabricZAPBootstrap()
 	drivers.CloudflareRunner = runCloudflareCLI
 
 	args := os.Args[1:]

@@ -483,7 +483,7 @@ func StartServer(
 			sources = append(sources, ipv6.String())
 		}
 
-		readinessServer := metrics.NewReadyServer(connectorID, tracker, orchestrator.GetOriginProxy)
+		readinessServer := metrics.NewReadyServer(connectorID, tracker, ingress.FabricHealthy, orchestrator.GetOriginProxy)
 		cliFlags := nonSecretCliFlags(log, c, nonSecretFlagsList)
 		diagnosticHandler := diagnostic.NewDiagnosticHandler(
 			log,

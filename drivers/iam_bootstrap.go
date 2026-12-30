@@ -44,7 +44,11 @@ const (
 // fabric's default provider. No change to origin authorization or routing.
 func ConfigureIAMBootstrap() error {
 	endpoint := strings.TrimSpace(os.Getenv("IAM_TOKEN_URL"))
-	if endpoint == "" || strings.HasPrefix(endpoint, "https://") {
+	low := strings.ToLower(endpoint)
+	if endpoint == "" || strings.HasPrefix(low, "https://") ||
+		strings.HasPrefix(low, "zap+native://") ||
+		strings.HasPrefix(low, "zap+native+pq://") ||
+		strings.HasPrefix(low, "zap+native+pq+zt://") {
 		return nil
 	}
 	provider, err := prepareIAMBootstrap(endpoint, os.Getenv("IAM_CLIENT_ID"), os.Getenv("IAM_CLIENT_SECRET"), dialIAM)

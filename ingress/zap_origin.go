@@ -6,6 +6,8 @@ package ingress
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,13 +17,17 @@ import (
 	"net/textproto"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	zaptransport "zap-proto.io/go/transport"
 )
 
 const (
 	zapProtoDefault         = "ZAP/1.0"
 	defaultMaxZAPOriginBody = 64 << 20
 	maxNativeZAPFrameSize   = 64 << 20
+	defaultDirectZAPPort    = "9653"
 	zapOriginReadTimeout    = 30 * time.Second
 	zapOriginWriteTimeout   = 15 * time.Second
 	zapOriginMaxIdleConns   = 64
@@ -106,15 +112,19 @@ type pooledZAPConn struct {
 	returnedAt time.Time
 }
 
-// ZAPOriginRoundTripper sends HTTP requests to a zap:// / zap+pq:// / zap+purepq://
-// origin as Pure Native Binary PQ ZAP frames (0x82/0x83/0x84, NextProtos nil)
-// over pooled Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA) connections dialed
-// through ZTDialer (enforcing unconditional ZT-only fail-closed lockdown).
+// ZAPOriginRoundTripper sends HTTP requests to a zap:// / zap+pq:// / zap+purepq:// /
+// zap+native+pq:// origin as Pure Native Binary PQ ZAP frames (0x82/0x83/0x84,
+// NextProtos nil) over pooled Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA) connections
+// dialed either through ZTDialer (data plane) or direct private .zt DNS (control-plane
+// IAM / ZT bootstrap).
 type ZAPOriginRoundTripper struct {
-	targetURL *url.URL
-	dialer    *ZTDialer
-	maxBody   int64
-	idle      chan pooledZAPConn
+	targetURL  *url.URL
+	dialer     *ZTDialer
+	directDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	pqTLSMu    sync.RWMutex
+	pqTLS      *tls.Config
+	maxBody    int64
+	idle       chan pooledZAPConn
 }
 
 // NewZAPOriginRoundTripper creates a Pure Native Binary PQ ZAP RoundTripper for targetURL.
@@ -130,6 +140,107 @@ func NewZAPOriginRoundTripper(targetURL *url.URL, dialer *ZTDialer) *ZAPOriginRo
 	}
 }
 
+// NewDirectZAPRoundTripper creates a Pure Native Binary PQ ZAP (0x82/0x83/0x84,
+// ML-KEM-1024 + ML-DSA, NextProtos nil) RoundTripper that dials private .zt DNS
+// directly without going through hanzo.ai/fabric (eliminating circular bootstrap
+// dependencies when dmz mints IAM tokens or talks to the ZT controller).
+// Legacy zap-http:// schemes, non-ZAP schemes, and non-.zt targets are rejected fail-closed.
+func NewDirectZAPRoundTripper(
+	targetURL *url.URL,
+	pqTLS *tls.Config,
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
+) (*ZAPOriginRoundTripper, error) {
+	if targetURL == nil {
+		return nil, errors.New("dmz/zap: nil target URL")
+	}
+	if IsLegacyZAPScheme(targetURL.Scheme) {
+		return nil, fmt.Errorf("%w: %q", ErrLegacyZAPSchemeBlocked, targetURL.String())
+	}
+	if !IsZAPScheme(targetURL.Scheme) {
+		return nil, fmt.Errorf("dmz/zap: unsupported scheme %q; expected zap+native+pq://", targetURL.Scheme)
+	}
+	if _, ok := ResolveZTTarget(targetURL.String()); !ok {
+		return nil, fmt.Errorf("%w: zap target %q rejected", ErrNonZTOriginBlocked, targetURL.String())
+	}
+	if dialFn == nil {
+		d := &net.Dialer{
+			Timeout:   defaultZTDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}
+		dialFn = d.DialContext
+	}
+	var clonedTLS *tls.Config
+	if pqTLS != nil {
+		clonedTLS = pqTLS.Clone()
+	}
+	return &ZAPOriginRoundTripper{
+		targetURL:  targetURL,
+		directDial: dialFn,
+		pqTLS:      clonedTLS,
+		maxBody:    defaultMaxZAPOriginBody,
+		idle:       make(chan pooledZAPConn, zapOriginMaxIdleConns),
+	}, nil
+}
+
+// CloseIdleConnections closes all idle pooled Pure-PQ ZAP connections.
+func (z *ZAPOriginRoundTripper) CloseIdleConnections() {
+	for {
+		select {
+		case pc := <-z.idle:
+			_ = pc.conn.Close()
+		default:
+			return
+		}
+	}
+}
+
+func (z *ZAPOriginRoundTripper) currentPQTLS() *tls.Config {
+	z.pqTLSMu.RLock()
+	cfg := z.pqTLS
+	z.pqTLSMu.RUnlock()
+	if cfg == nil {
+		return nil
+	}
+	return cfg.Clone()
+}
+
+func (z *ZAPOriginRoundTripper) setPQTLS(cfg *tls.Config) {
+	z.pqTLSMu.Lock()
+	if cfg != nil {
+		z.pqTLS = cfg.Clone()
+	} else {
+		z.pqTLS = nil
+	}
+	z.pqTLSMu.Unlock()
+}
+
+func (z *ZAPOriginRoundTripper) dialPurePQDirect(ctx context.Context, addr string) (net.Conn, error) {
+	rawConn, err := z.directDial(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	host := addr
+	if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		host = h
+	}
+	tlsCfg, err := BuildPurePQTLSConfig(z.currentPQTLS(), host)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("dmz/zap: pure-pq tls handshake to %s: %w", addr, err)
+	}
+	st := tlsConn.ConnectionState()
+	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("dmz/zap: pure-pq verify failed for %s: %w", addr, err)
+	}
+	return tlsConn, nil
+}
+
 func (z *ZAPOriginRoundTripper) acquire(req *http.Request, addr string) (pooledZAPConn, bool, error) {
 	for {
 		select {
@@ -140,7 +251,15 @@ func (z *ZAPOriginRoundTripper) acquire(req *http.Request, addr string) (pooledZ
 			}
 			return pc, true, nil
 		default:
-			conn, err := z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
+			var (
+				conn net.Conn
+				err  error
+			)
+			if z.directDial != nil {
+				conn, err = z.dialPurePQDirect(req.Context(), addr)
+			} else {
+				conn, err = z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
+			}
 			if err != nil {
 				return pooledZAPConn{}, false, err
 			}
@@ -173,6 +292,12 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
+	if z.targetURL == nil {
+		return nil, errors.New("dmz/zap: nil target URL")
+	}
+	if IsLegacyZAPScheme(z.targetURL.Scheme) || (req.URL != nil && IsLegacyZAPScheme(req.URL.Scheme)) {
+		return nil, fmt.Errorf("%w: request %q rejected", ErrLegacyZAPSchemeBlocked, z.targetURL.String())
+	}
 	dialTarget := z.targetURL.String()
 	svc, ok := ResolveZTTarget(dialTarget)
 	if !ok {
@@ -188,6 +313,8 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	addr := svc + ".zt"
 	if port := z.targetURL.Port(); port != "" {
 		addr = net.JoinHostPort(addr, port)
+	} else if z.directDial != nil {
+		addr = net.JoinHostPort(addr, defaultDirectZAPPort)
 	}
 
 	attempts := 1

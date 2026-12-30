@@ -127,6 +127,11 @@ func cachedPurePQTLSAssets(now time.Time) (*pqTLSCacheEntry, error) {
 // LAN, loopback, K8s CIDRs, non-.zt DNS, unix sockets, SOCKS, or Warp routing).
 var ErrNonZTOriginBlocked = errors.New("dmz: non-zt origin dial blocked; hanzoai/dmz dials hanzozt (zt://, zap*://, *.zt) exclusively")
 
+// ErrLegacyZAPSchemeBlocked is returned unconditionally whenever legacy ZAP-HTTP
+// (zap-http://, zap+http://) is configured instead of Pure Native Binary PQ ZAP
+// (zap+native+pq://).
+var ErrLegacyZAPSchemeBlocked = errors.New("dmz: legacy zap-http scheme blocked; use zap+native+pq://")
+
 var (
 	ztDialMu   sync.RWMutex
 	ztDialFunc = hzfabric.DialContext
@@ -161,8 +166,19 @@ func currentFabricDial() func(context.Context, string) (net.Conn, error) {
 func IsZTScheme(scheme string) bool {
 	switch strings.ToLower(strings.TrimSpace(scheme)) {
 	case "zt", "zt+http", "zt+https",
-		"zap", "zap+pq", "zap+purepq",
-		"zap+zt", "zap+pq+zt", "zap+purepq+zt":
+		"zap", "zap+pq", "zap+purepq", "zap+native", "zap+native+pq",
+		"zap+zt", "zap+pq+zt", "zap+purepq+zt", "zap+native+pq+zt":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLegacyZAPScheme reports whether scheme names retired ZAP-HTTP framing, which
+// is unconditionally rejected fail-closed.
+func IsLegacyZAPScheme(scheme string) bool {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "zap-http", "zap+http", "zap-http+zt", "zap+http+zt":
 		return true
 	default:
 		return false
@@ -198,6 +214,9 @@ func ResolveZTTarget(raw string) (string, bool) {
 	hostPort := s
 	if idx := strings.Index(s, "://"); idx >= 0 {
 		scheme := strings.ToLower(strings.TrimSpace(s[:idx]))
+		if IsLegacyZAPScheme(scheme) {
+			return "", false
+		}
 		explicitZTOrZAP = IsZTScheme(scheme)
 		hostPort = s[idx+3:]
 	}

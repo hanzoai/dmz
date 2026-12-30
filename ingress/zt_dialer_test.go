@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,10 +22,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp"
 	hzfabric "hanzo.ai/fabric"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 
 	"github.com/cloudflare/cloudflared/config"
 	dmztest "github.com/cloudflare/cloudflared/internal/test"
@@ -315,27 +314,23 @@ func TestPurePQZAPOriginEndToEnd(t *testing.T) {
 			negotiatedVersion = cs.Version
 
 			br := bufio.NewReader(tlsSrv)
-			reqFrame, err := readZAPFrame(br)
+			reqFrame, err := ReadZAPFrame(br)
 			if err != nil {
 				return
 			}
-			freq := fasthttp.AcquireRequest()
-			defer fasthttp.ReleaseRequest(freq)
-			if err := zaphttp.UnmarshalRequest(reqFrame, freq); err != nil {
-				return
-			}
-
-			fresp := fasthttp.AcquireResponse()
-			defer fasthttp.ReleaseResponse(fresp)
-			fresp.SetStatusCode(http.StatusOK)
-			fresp.Header.Set("X-ZAP-PurePQ", "mlkem1024-mldsa65")
-			fresp.SetBodyString("zap-ok:" + string(freq.RequestURI()))
-
-			respFrame, err := zaphttp.MarshalResponse(fresp)
+			opReq, err := DecodeNativeZAPOpRequest(reqFrame)
 			if err != nil {
 				return
 			}
-			_ = writeZAPFrame(tlsSrv, respFrame)
+			_, reqURI, _ := strings.Cut(opReq.OpID, " ")
+			respFrame := EncodeNativeZAPOpResponse(NativeZAPOpResponse{
+				Status: http.StatusOK,
+				Headers: []NativeZAPHeaderPair{
+					{Key: "X-ZAP-PurePQ", Value: "mlkem1024-mldsa65"},
+				},
+				Payload: []byte("zap-ok:" + reqURI),
+			})
+			_ = WriteZAPFrame(tlsSrv, respFrame)
 		}()
 		return clientPipe, nil
 	})
@@ -393,25 +388,20 @@ func TestZAPOriginReusesPooledPurePQConnection(t *testing.T) {
 			}
 			br := bufio.NewReader(tlsSrv)
 			for {
-				reqFrame, err := readZAPFrame(br)
+				reqFrame, err := ReadZAPFrame(br)
 				if err != nil {
 					return
 				}
-				freq := fasthttp.AcquireRequest()
-				err = zaphttp.UnmarshalRequest(reqFrame, freq)
+				opReq, err := DecodeNativeZAPOpRequest(reqFrame)
 				if err != nil {
-					fasthttp.ReleaseRequest(freq)
 					return
 				}
-				uri := string(freq.RequestURI())
-				fasthttp.ReleaseRequest(freq)
-
-				fresp := fasthttp.AcquireResponse()
-				fresp.SetStatusCode(http.StatusOK)
-				fresp.SetBodyString("ok:" + uri)
-				respFrame, err := zaphttp.MarshalResponse(fresp)
-				fasthttp.ReleaseResponse(fresp)
-				if err != nil || writeZAPFrame(tlsSrv, respFrame) != nil {
+				_, uri, _ := strings.Cut(opReq.OpID, " ")
+				respFrame := EncodeNativeZAPOpResponse(NativeZAPOpResponse{
+					Status:  http.StatusOK,
+					Payload: []byte("ok:" + uri),
+				})
+				if WriteZAPFrame(tlsSrv, respFrame) != nil {
 					return
 				}
 			}

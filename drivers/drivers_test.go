@@ -17,16 +17,15 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp"
 	hzfabric "hanzo.ai/fabric"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 
 	"github.com/cloudflare/cloudflared/ingress"
 )
@@ -424,28 +423,26 @@ func TestCloudPresetsPurePQZAPEndToEnd(t *testing.T) {
 			curves = append(curves, ts.ConnectionState().CurveID)
 			mu.Unlock()
 			br := bufio.NewReader(ts)
-			var hdr [4]byte
-			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			frame, err := ingress.ReadZAPFrame(br)
+			if err != nil {
 				return
 			}
-			frame := make([]byte, binary.BigEndian.Uint32(hdr[:]))
-			if _, err := io.ReadFull(br, frame); err != nil {
+			opReq, err := ingress.DecodeNativeZAPOpRequest(frame)
+			if err != nil {
 				return
 			}
-			freq := fasthttp.AcquireRequest()
-			defer fasthttp.ReleaseRequest(freq)
-			if zaphttp.UnmarshalRequest(frame, freq) != nil {
-				return
+			var driverHdr string
+			for _, kv := range opReq.Headers {
+				if strings.EqualFold(kv.Key, "X-DMZ-Driver") {
+					driverHdr = kv.Value
+					break
+				}
 			}
-			fresp := fasthttp.AcquireResponse()
-			defer fasthttp.ReleaseResponse(fresp)
-			fresp.SetStatusCode(http.StatusOK)
-			fresp.SetBodyString("pure-pq-zap:" + string(freq.Header.Peek("X-DMZ-Driver")))
-			respFrame, _ := zaphttp.MarshalResponse(fresp)
-			var rh [4]byte
-			binary.BigEndian.PutUint32(rh[:], uint32(len(respFrame)))
-			_, _ = ts.Write(rh[:])
-			_, _ = ts.Write(respFrame)
+			respFrame := ingress.EncodeNativeZAPOpResponse(ingress.NativeZAPOpResponse{
+				Status:  http.StatusOK,
+				Payload: []byte("pure-pq-zap:" + driverHdr),
+			})
+			_ = ingress.WriteZAPFrame(ts, respFrame)
 		}()
 		return cPipe, nil
 	})

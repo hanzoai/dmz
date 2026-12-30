@@ -169,11 +169,11 @@ func IsZTScheme(scheme string) bool {
 	}
 }
 
-// IsZAPScheme reports whether scheme speaks Pure-PQ ZAP-HTTP origin framing.
+// IsZAPScheme reports whether scheme speaks Pure Native Binary PQ ZAP origin framing.
 func IsZAPScheme(scheme string) bool {
 	switch strings.ToLower(strings.TrimSpace(scheme)) {
-	case "zap", "zap+pq", "zap+purepq",
-		"zap+zt", "zap+pq+zt", "zap+purepq+zt":
+	case "zap", "zap+pq", "zap+purepq", "zap+native", "zap+native+pq",
+		"zap+zt", "zap+pq+zt", "zap+purepq+zt", "zap+native+pq+zt":
 		return true
 	default:
 		return false
@@ -332,6 +332,7 @@ func BuildPurePQTLSConfig(base *tls.Config, dialHost string) (*tls.Config, error
 		}
 	}
 	cfg.MinVersion = tls.VersionTLS13
+	cfg.NextProtos = nil
 	return zaptransport.PurePQTLSConfig(cfg), nil
 }
 

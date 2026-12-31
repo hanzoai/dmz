@@ -17,6 +17,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	zaptransport "zap-proto.io/go/transport"
@@ -112,8 +113,9 @@ type pooledZAPConn struct {
 }
 
 type zapOriginPeer struct {
-	targetURL *url.URL
-	idle      chan pooledZAPConn
+	targetURL    *url.URL
+	idle         chan pooledZAPConn
+	last503Close atomic.Int64 // unix nanos
 }
 
 // ZAPOriginRoundTripper sends HTTP requests to one or more zap:// / zap+pq:// /
@@ -232,6 +234,21 @@ func closePeerIdleZAPConns(peer *zapOriginPeer) {
 			return
 		}
 	}
+}
+
+func closePeerIdleZAPConnsOn503(peer *zapOriginPeer) {
+	if peer == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := peer.last503Close.Load()
+	if prev > 0 && now-prev < DefaultStatus503RotateInterval.Nanoseconds() {
+		return
+	}
+	if !peer.last503Close.CompareAndSwap(prev, now) {
+		return
+	}
+	closePeerIdleZAPConns(peer)
 }
 
 func (z *ZAPOriginRoundTripper) currentPQTLS() *tls.Config {
@@ -385,7 +402,7 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 
 	n := len(z.peers)
 	attempts := DefaultMaxFailoverAttempts
-	if n > 1 {
+	if n > 1 && attempts > n {
 		attempts = n
 	}
 	if isProbeDial(req.Context()) {
@@ -398,8 +415,9 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	}
 
 	var (
-		lastResp *http.Response
-		lastErr  error
+		lastResp      *http.Response
+		lastErr       error
+		statusRetries int
 	)
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := req.Context().Err(); err != nil {
@@ -444,11 +462,16 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		}
 
 		// Close broken/unhealthy connection and eject this peer immediately.
+		// Rate-limit full idle-pool eviction on HTTP 503 bursts to avoid ZT circuit churn.
 		_ = pc.conn.Close()
 		if z.pool != nil {
 			z.pool.Eject(idx)
 		}
-		closePeerIdleZAPConns(peer)
+		if exchErr == nil && resp.StatusCode == http.StatusServiceUnavailable {
+			closePeerIdleZAPConnsOn503(peer)
+		} else {
+			closePeerIdleZAPConns(peer)
+		}
 
 		lastResp, lastErr = resp, exchErr
 		if attempt+1 >= attempts || req.Context().Err() != nil {
@@ -466,11 +489,12 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 			continue
 		}
 
-		// Transient 502/503/504 response: retry ONLY on idempotent methods.
-		if !isIdempotentMethod(req.Method) {
+		// Strictly cap HTTP 502/503/504 status retries to max 1 retry (2 total attempts).
+		if statusRetries >= DefaultMaxStatusRetries || !isIdempotentMethod(req.Method) {
 			return resp, nil
 		}
-		drainAndClose(resp.Body)
+		statusRetries++
+		_ = resp.Body.Close()
 		lastResp = nil
 	}
 	return lastResp, lastErr

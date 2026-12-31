@@ -518,3 +518,242 @@ func TestZAPOriginPoolZeroBlipFailoverAndPOSTSafety(t *testing.T) {
 		assert.EqualValues(t, 1, postDeliveries.Load())
 	})
 }
+
+type countingIdleCloseRT struct {
+	http.RoundTripper
+	idleCloses atomic.Int32
+}
+
+func (c *countingIdleCloseRT) CloseIdleConnections() {
+	c.idleCloses.Add(1)
+	if ci, ok := c.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
+func TestFailoverGetBodyFailureAfter503Returns503Intact(t *testing.T) {
+	t.Run("FailoverOriginRoundTripper", func(t *testing.T) {
+		srv0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "upstream-503-body")
+		}))
+		defer srv0.Close()
+		srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv1.Close()
+
+		u0, _ := url.Parse(srv0.URL)
+		u1, _ := url.Parse(srv1.URL)
+		rt := NewFailoverOriginRoundTripper([]*url.URL{u0, u1}, func(*url.URL) http.RoundTripper {
+			return &http.Transport{DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext}
+		}, time.Second)
+		defer rt.CloseIdleConnections()
+
+		req, err := http.NewRequest(http.MethodGet, "http://api.hanzo.ai/v1/query", strings.NewReader("query-body"))
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) {
+			return nil, errors.New("simulated GetBody failure")
+		}
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err, "failing GetBody after 503 must return the intact 503 response, never (nil, nil)")
+		require.NotNil(t, resp)
+		defer func() { _ = resp.Body.Close() }()
+		body, readErr := io.ReadAll(resp.Body)
+		require.NoError(t, readErr)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		assert.Equal(t, "upstream-503-body", string(body))
+	})
+
+	t.Run("ingressPool", func(t *testing.T) {
+		l := newPipeListener()
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "ingress-503-body")
+		})}
+		go func() { _ = srv.Serve(l) }()
+		defer func() { _ = srv.Close() }()
+		defer SetZTFabricDialerForTest(func(context.Context, string) (net.Conn, error) { return l.DialPipe() })()
+
+		u, _ := url.Parse("zt://ingress")
+		service := &httpService{url: u}
+		log := zerolog.Nop()
+		require.NoError(t, service.start(&log, nil, originRequestFromConfig(config.OriginRequestConfig{})))
+
+		req, err := http.NewRequest(http.MethodGet, "http://api.hanzo.ai/v1/query", strings.NewReader("query-body"))
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) {
+			return nil, errors.New("simulated GetBody failure")
+		}
+
+		resp, err := service.RoundTrip(req)
+		require.NoError(t, err, "failing GetBody after 503 on ingressPool must return intact 503, never (nil, nil)")
+		require.NotNil(t, resp)
+		defer func() { _ = resp.Body.Close() }()
+		body, readErr := io.ReadAll(resp.Body)
+		require.NoError(t, readErr)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		assert.Equal(t, "ingress-503-body", string(body))
+	})
+}
+
+func TestFailover503StatusRetriesCappedAtOneAndRateLimited(t *testing.T) {
+	t.Run("FailoverOriginRoundTripper_4_origins_all_503", func(t *testing.T) {
+		var totalUpstreamHits atomic.Int32
+		servers := make([]*httptest.Server, 4)
+		urls := make([]*url.URL, 4)
+		for i := range servers {
+			servers[i] = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				totalUpstreamHits.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "outage")
+			}))
+			defer servers[i].Close()
+			urls[i], _ = url.Parse(servers[i].URL)
+		}
+
+		var wrappers []*countingIdleCloseRT
+		rt := NewFailoverOriginRoundTripper(urls, func(*url.URL) http.RoundTripper {
+			w := &countingIdleCloseRT{
+				RoundTripper: &http.Transport{DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext},
+			}
+			wrappers = append(wrappers, w)
+			return w
+		}, 50*time.Millisecond)
+		defer rt.CloseIdleConnections()
+
+		// Single request across 4 origins all returning 503 MUST execute strictly <= 2 attempts (max 1 retry).
+		resp, err := rt.RoundTrip(httptestRequest("api.hanzo.ai", "/v1/outage"))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		assert.EqualValues(t, 2, totalUpstreamHits.Load(), "HTTP 503 retries must be strictly capped at 1 retry (2 total attempts)")
+
+		// Burst of 20 requests returning 503 MUST rate-limit CloseIdleConnections to at most 1 per peer within 2s.
+		totalUpstreamHits.Store(0)
+		for range 20 {
+			r, rerr := rt.RoundTrip(httptestRequest("api.hanzo.ai", "/v1/outage"))
+			require.NoError(t, rerr)
+			require.NotNil(t, r)
+			_ = r.Body.Close()
+			assert.Equal(t, http.StatusServiceUnavailable, r.StatusCode)
+		}
+		assert.EqualValues(t, 40, totalUpstreamHits.Load(), "20 requests during 503 outage must make at most 2 attempts each (40 total)")
+		// Wait briefly for any in-flight bounded idle-close goroutines to settle.
+		require.Eventually(t, func() bool {
+			for i := range rt.peerClosers {
+				if rt.peerClosers[i].closing.Load() {
+					return false
+				}
+			}
+			return true
+		}, time.Second, 5*time.Millisecond)
+		for i, w := range wrappers {
+			assert.LessOrEqual(t, w.idleCloses.Load(), int32(1), "peer %d CloseIdleConnections must be rate-limited during 503 burst", i)
+		}
+	})
+
+	t.Run("ingressPool_503_capped_at_2_attempts_and_rotation_rate_limited", func(t *testing.T) {
+		var hits atomic.Int32
+		var dropMode atomic.Bool
+		l := newPipeListener()
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if dropMode.Load() {
+				if hj, ok := w.(http.Hijacker); ok {
+					c, _, herr := hj.Hijack()
+					if herr == nil {
+						_ = c.Close()
+						return
+					}
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "outage")
+		})}
+		go func() { _ = srv.Serve(l) }()
+		defer func() { _ = srv.Close() }()
+		defer SetZTFabricDialerForTest(func(context.Context, string) (net.Conn, error) { return l.DialPipe() })()
+
+		rules, err := ParseIngress(&config.Configuration{Ingress: []config.UnvalidatedIngressRule{{Service: "zt://ingress"}}})
+		require.NoError(t, err)
+		log := zerolog.Nop()
+		stop := make(chan struct{})
+		defer close(stop)
+		require.NoError(t, rules.StartOrigins(&log, stop))
+		service := rules.CatchAll().Service.(*httpService)
+		pool := service.transport.(*ingressTransport)
+
+		// Burst of 10 requests during a 503 outage: strictly <= 2 attempts per
+		// request (20 hits total) and at most 1 rotation within the 2s rate-limit window.
+		for range 10 {
+			resp, rerr := service.RoundTrip(httptestRequest("api.hanzo.ai", "/v1/outage"))
+			require.NoError(t, rerr)
+			require.NotNil(t, resp)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		}
+		assert.EqualValues(t, 20, hits.Load(), "10 requests during 503 outage must make strictly 2 attempts each")
+		assert.EqualValues(t, 1, pool.rotations.Load(), "503 burst must rate-limit evictAndRotate to 1 rotation per 2s window")
+
+		// A transport/EOF drop must still rotate immediately without waiting for the 503 rate limit.
+		dropMode.Store(true)
+		resp, rerr := service.RoundTrip(httptestRequest("api.hanzo.ai", "/v1/drop"))
+		require.Error(t, rerr)
+		require.Nil(t, resp)
+		assert.Greater(t, pool.rotations.Load(), int64(1), "transport/EOF error must rotate immediately")
+	})
+
+	t.Run("ZAPOriginPool_3_origins_all_503_capped_at_2_attempts", func(t *testing.T) {
+		caPool, serverCert, clientCert := dmztest.PurePQTestPKI(t, "edge-0.zt", "edge-1.zt", "edge-2.zt")
+		serverTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+			Certificates: []tls.Certificate{serverCert},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    caPool,
+		})
+		clientTLS := &tls.Config{
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{clientCert},
+			ServerName:   hzfabric.MeshInternalSNI,
+		}
+
+		var hits atomic.Int32
+		defer SetZTFabricDialerForTest(func(_ context.Context, _ string) (net.Conn, error) {
+			clientPipe, serverPipe := net.Pipe()
+			go func() {
+				defer func() { _ = serverPipe.Close() }()
+				tlsSrv := tls.Server(serverPipe, serverTLS)
+				if err := tlsSrv.Handshake(); err != nil {
+					return
+				}
+				br := bufio.NewReader(tlsSrv)
+				if _, err := ReadZAPFrame(br); err != nil {
+					return
+				}
+				hits.Add(1)
+				respFrame := EncodeNativeZAPOpResponse(NativeZAPOpResponse{
+					Status:  http.StatusServiceUnavailable,
+					Payload: []byte("zap-503"),
+				})
+				_ = WriteZAPFrame(tlsSrv, respFrame)
+			}()
+			return clientPipe, nil
+		})()
+
+		urls, err := ParseOriginList("zap+pq://edge-0:9653,zap+pq://edge-1:9653,zap+pq://edge-2:9653")
+		require.NoError(t, err)
+		rt := NewZAPOriginPoolRoundTripper(urls, &ZTDialer{PQTLS: clientTLS, Timeout: 2 * time.Second}, time.Second)
+		defer rt.CloseIdleConnections()
+
+		resp, err := rt.RoundTrip(httptestRequest("api.hanzo.ai", "/v1/zap-outage"))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		assert.EqualValues(t, 2, hits.Load(), "ZAP 503 retries must be strictly capped at 1 retry (2 total attempts)")
+	})
+}

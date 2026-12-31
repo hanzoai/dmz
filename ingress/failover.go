@@ -24,8 +24,18 @@ const (
 	DefaultOriginEjectBackoff = 5 * time.Second
 
 	// DefaultMaxFailoverAttempts caps total upstream attempts per request
-	// (initial try + up to 2 retries across healthy peers / fresh circuits).
+	// (initial try + up to 2 retries ONLY for pure dial/connect/transport errors).
 	DefaultMaxFailoverAttempts = 3
+
+	// DefaultMaxStatusRetries strictly caps HTTP 502/503/504 status retries to
+	// at most 1 retry (2 total attempts) regardless of peer count to prevent
+	// amplification storms during real upstream outages.
+	DefaultMaxStatusRetries = 1
+
+	// DefaultStatus503RotateInterval rate-limits pool rotation and idle-connection
+	// eviction triggered by HTTP 503 responses so upstream 503 bursts never cause
+	// a Pure-PQ ZT circuit handshake storm.
+	DefaultStatus503RotateInterval = 2 * time.Second
 )
 
 // originDialError tags errors that happened strictly during TCP/ZT/TLS dialing
@@ -267,23 +277,23 @@ func canRetryAfterFailure(req *http.Request, bodyTracker *deferredCloseBody, err
 	return isRetryableStatus(statusCode)
 }
 
-func prepareRetryRequest(orig *http.Request, bodyTracker *deferredCloseBody) (*http.Request, *deferredCloseBody, bool) {
+func prepareRetryRequest(orig *http.Request, bodyTracker *deferredCloseBody) (*http.Request, *deferredCloseBody, error) {
 	reqCopy := orig.Clone(orig.Context())
 	reqCopy.Host = orig.Host
 	if bodyTracker == nil {
-		return reqCopy, nil, true
+		return reqCopy, nil, nil
 	}
 	if !bodyTracker.wasRead() {
 		bodyTracker.resetForRetry()
 		reqCopy.Body = bodyTracker
-		return reqCopy, bodyTracker, true
+		return reqCopy, bodyTracker, nil
 	}
 	if orig.GetBody == nil {
-		return nil, nil, false
+		return nil, nil, errors.New("dmz: request body cannot be rewound for retry")
 	}
 	fresh, err := orig.GetBody()
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, err
 	}
 	bodyTracker.forceClose()
 	nextTracker := newDeferredCloseBody(fresh)
@@ -292,7 +302,7 @@ func prepareRetryRequest(orig *http.Request, bodyTracker *deferredCloseBody) (*h
 	} else {
 		reqCopy.Body = fresh
 	}
-	return reqCopy, nextTracker, true
+	return reqCopy, nextTracker, nil
 }
 
 // ParseOriginList splits a single or comma-separated origin list into validated
@@ -420,14 +430,22 @@ func (p *OriginPeerPool) Pick(tried []bool) int {
 	return start
 }
 
+type peerIdleCloser struct {
+	closing      atomic.Bool
+	last503Close atomic.Int64 // unix nanos
+}
+
 // FailoverOriginRoundTripper distributes HTTP requests across 1..N origin
 // peers, immediately ejecting any peer that drops connections, fails dial, or
 // returns 502/503/504, and safely retrying on healthy peers.
 type FailoverOriginRoundTripper struct {
-	pool       *OriginPeerPool
-	targets    []*url.URL
-	transports []http.RoundTripper
-	maxTries   int
+	pool                   *OriginPeerPool
+	targets                []*url.URL
+	transports             []http.RoundTripper
+	peerClosers            []peerIdleCloser
+	maxTries               int
+	status503CloseInterval time.Duration
+	nowFn                  func() time.Time
 }
 
 // NewFailoverOriginRoundTripper builds a failover RoundTripper over targets.
@@ -451,15 +469,14 @@ func NewFailoverOriginRoundTripper(
 		}
 		trs[i] = rt
 	}
-	maxTries := DefaultMaxFailoverAttempts
-	if len(targets) > maxTries {
-		maxTries = len(targets)
-	}
 	return &FailoverOriginRoundTripper{
-		pool:       NewOriginPeerPool(len(targets), ejectBackoff),
-		targets:    cloned,
-		transports: trs,
-		maxTries:   maxTries,
+		pool:                   NewOriginPeerPool(len(targets), ejectBackoff),
+		targets:                cloned,
+		transports:             trs,
+		peerClosers:            make([]peerIdleCloser, len(targets)),
+		maxTries:               DefaultMaxFailoverAttempts,
+		status503CloseInterval: DefaultStatus503RotateInterval,
+		nowFn:                  time.Now,
 	}
 }
 
@@ -475,6 +492,42 @@ func (f *FailoverOriginRoundTripper) CloseIdleConnections() {
 	}
 }
 
+// closePeerIdleBounded triggers at most one in-flight CloseIdleConnections per
+// peer (preventing unbounded goroutine bursts) and rate-limits HTTP 503 driven
+// eviction to status503CloseInterval (default 2s).
+func (f *FailoverOriginRoundTripper) closePeerIdleBounded(idx int, is503 bool) {
+	ci, ok := f.transports[idx].(interface{ CloseIdleConnections() })
+	if !ok {
+		return
+	}
+	closer := &f.peerClosers[idx]
+	if is503 {
+		interval := f.status503CloseInterval
+		if interval <= 0 {
+			interval = DefaultStatus503RotateInterval
+		}
+		nowFn := f.nowFn
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		now := nowFn().UnixNano()
+		prev := closer.last503Close.Load()
+		if prev > 0 && now-prev < interval.Nanoseconds() {
+			return
+		}
+		if !closer.last503Close.CompareAndSwap(prev, now) {
+			return
+		}
+	}
+	if !closer.closing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer closer.closing.Store(false)
+		ci.CloseIdleConnections()
+	}()
+}
+
 func (f *FailoverOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		if req.Body != nil {
@@ -485,11 +538,11 @@ func (f *FailoverOriginRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 
 	n := len(f.targets)
 	attempts := f.maxTries
-	if n > 1 && attempts > n {
-		attempts = n
-	}
 	if attempts < 1 {
 		attempts = 1
+	}
+	if n > 1 && attempts > n {
+		attempts = n
 	}
 
 	var tried []bool
@@ -504,8 +557,11 @@ func (f *FailoverOriginRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 		attemptReq.Body = tracker
 	}
 
-	var lastResp *http.Response
-	var lastErr error
+	var (
+		lastResp      *http.Response
+		lastErr       error
+		statusRetries int
+	)
 
 	for attempt := 0; attempt < attempts; attempt++ {
 		idx := f.pool.Pick(tried)
@@ -524,17 +580,23 @@ func (f *FailoverOriginRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 			return resp, nil
 		}
 
-		// Record failure and eject the unhealthy peer immediately.
-		f.pool.Eject(idx)
-		if ci, ok := f.transports[idx].(interface{ CloseIdleConnections() }); ok {
-			go ci.CloseIdleConnections()
-		}
-
 		statusCode := 0
 		if resp != nil {
 			statusCode = resp.StatusCode
 		}
 		lastResp, lastErr = resp, err
+
+		// Record failure and eject the unhealthy peer immediately.
+		// Rate-limit idle pool eviction on HTTP 503 bursts to avoid ZT circuit churn.
+		f.pool.Eject(idx)
+		f.closePeerIdleBounded(idx, err == nil && statusCode == http.StatusServiceUnavailable)
+
+		// Strictly cap HTTP 502/503/504 status retries to max 1 retry (2 total attempts)
+		// regardless of peer count.
+		if err == nil && statusRetries >= DefaultMaxStatusRetries {
+			tracker.release()
+			return lastResp, nil
+		}
 
 		if attempt+1 >= attempts || !canRetryAfterFailure(req, tracker, err, statusCode) {
 			if err != nil {
@@ -545,17 +607,29 @@ func (f *FailoverOriginRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 			return lastResp, lastErr
 		}
 
+		// Prepare retry request BEFORE closing resp.Body / clearing lastResp so a
+		// failing GetBody() returns lastResp intact instead of (nil, nil).
+		nextReq, nextTracker, prepErr := prepareRetryRequest(req, tracker)
+		if prepErr != nil {
+			if lastResp != nil {
+				tracker.release()
+				return lastResp, nil
+			}
+			tracker.forceClose()
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, prepErr
+		}
+
+		if err == nil {
+			statusRetries++
+		}
 		if resp != nil {
 			// Close without draining so http.Transport drops the failing
 			// backend's keep-alive connection instead of pooling it.
 			_ = resp.Body.Close()
 			lastResp = nil
-		}
-
-		nextReq, nextTracker, ok := prepareRetryRequest(req, tracker)
-		if !ok {
-			tracker.forceClose()
-			return nil, lastErr
 		}
 		attemptReq = nextReq
 		tracker = nextTracker

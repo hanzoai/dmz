@@ -111,33 +111,61 @@ type pooledZAPConn struct {
 	returnedAt time.Time
 }
 
-// ZAPOriginRoundTripper sends HTTP requests to a zap:// / zap+pq:// / zap+purepq:// /
-// zap+native+pq:// origin as Pure Native Binary PQ ZAP frames (0x82/0x83/0x84,
-// NextProtos nil) over pooled Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA) connections
-// dialed either through ZTDialer (data plane) or direct private .zt DNS (control-plane
-// IAM / ZT bootstrap).
+type zapOriginPeer struct {
+	targetURL *url.URL
+	idle      chan pooledZAPConn
+}
+
+// ZAPOriginRoundTripper sends HTTP requests to one or more zap:// / zap+pq:// /
+// zap+purepq:// / zap+native+pq:// origins as Pure Native Binary PQ ZAP frames
+// (0x82/0x83/0x84, NextProtos nil) over pooled Pure-PQ mTLS 1.3 (ML-KEM-1024 +
+// ML-DSA) connections dialed either through ZTDialer (data plane) or direct
+// private .zt DNS (control-plane IAM / ZT bootstrap).
 type ZAPOriginRoundTripper struct {
 	targetURL  *url.URL
+	peers      []*zapOriginPeer
+	pool       *OriginPeerPool
 	dialer     *ZTDialer
 	directDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	pqTLSMu    sync.RWMutex
 	pqTLS      *tls.Config
 	maxBody    int64
-	idle       chan pooledZAPConn
 }
 
 // NewZAPOriginRoundTripper creates a Pure Native Binary PQ ZAP RoundTripper for targetURL.
 func NewZAPOriginRoundTripper(targetURL *url.URL, dialer *ZTDialer) *ZAPOriginRoundTripper {
+	return NewZAPOriginPoolRoundTripper([]*url.URL{targetURL}, dialer, DefaultOriginEjectBackoff)
+}
+
+// NewZAPOriginPoolRoundTripper creates a Pure Native Binary PQ ZAP RoundTripper
+// across one or more origin targets with automatic unhealthy-peer ejection and
+// zero-blip failover.
+func NewZAPOriginPoolRoundTripper(targets []*url.URL, dialer *ZTDialer, ejectBackoff time.Duration) *ZAPOriginRoundTripper {
 	if dialer == nil {
 		dialer = &ZTDialer{Timeout: defaultZTDialTimeout}
 	}
+	peers := make([]*zapOriginPeer, 0, len(targets))
+	for _, u := range targets {
+		peers = append(peers, &zapOriginPeer{
+			targetURL: u,
+			idle:      make(chan pooledZAPConn, zapOriginMaxIdleConns),
+		})
+	}
+	var primary *url.URL
+	if len(targets) > 0 {
+		primary = targets[0]
+	}
 	return &ZAPOriginRoundTripper{
-		targetURL: targetURL,
+		targetURL: primary,
+		peers:     peers,
+		pool:      NewOriginPeerPool(len(peers), ejectBackoff),
 		dialer:    dialer,
 		maxBody:   defaultMaxZAPOriginBody,
-		idle:      make(chan pooledZAPConn, zapOriginMaxIdleConns),
 	}
 }
+
+// Pool exposes the underlying peer health pool (for observability and tests).
+func (z *ZAPOriginRoundTripper) Pool() *OriginPeerPool { return z.pool }
 
 // NewDirectZAPRoundTripper creates a Pure Native Binary PQ ZAP (0x82/0x83/0x84,
 // ML-KEM-1024 + ML-DSA, NextProtos nil) RoundTripper that dials private .zt DNS
@@ -173,19 +201,32 @@ func NewDirectZAPRoundTripper(
 		clonedTLS = pqTLS.Clone()
 	}
 	return &ZAPOriginRoundTripper{
-		targetURL:  targetURL,
+		targetURL: targetURL,
+		peers: []*zapOriginPeer{{
+			targetURL: targetURL,
+			idle:      make(chan pooledZAPConn, zapOriginMaxIdleConns),
+		}},
+		pool:       NewOriginPeerPool(1, DefaultOriginEjectBackoff),
 		directDial: dialFn,
 		pqTLS:      clonedTLS,
 		maxBody:    defaultMaxZAPOriginBody,
-		idle:       make(chan pooledZAPConn, zapOriginMaxIdleConns),
 	}, nil
 }
 
 // CloseIdleConnections closes all idle pooled Pure-PQ ZAP connections.
 func (z *ZAPOriginRoundTripper) CloseIdleConnections() {
+	for _, peer := range z.peers {
+		closePeerIdleZAPConns(peer)
+	}
+}
+
+func closePeerIdleZAPConns(peer *zapOriginPeer) {
+	if peer == nil {
+		return
+	}
 	for {
 		select {
-		case pc := <-z.idle:
+		case pc := <-peer.idle:
 			_ = pc.conn.Close()
 		default:
 			return
@@ -240,67 +281,100 @@ func (z *ZAPOriginRoundTripper) dialPurePQDirect(ctx context.Context, addr strin
 	return tlsConn, nil
 }
 
-func (z *ZAPOriginRoundTripper) acquire(req *http.Request, addr string) (pooledZAPConn, bool, error) {
-	for {
-		select {
-		case pc := <-z.idle:
-			if time.Since(pc.returnedAt) > zapOriginIdleTimeout {
-				_ = pc.conn.Close()
-				continue
+func (z *ZAPOriginRoundTripper) acquire(req *http.Request, peer *zapOriginPeer, addr string, forceFresh bool) (pooledZAPConn, bool, error) {
+	if !forceFresh {
+		for {
+			select {
+			case pc := <-peer.idle:
+				if time.Since(pc.returnedAt) > zapOriginIdleTimeout {
+					_ = pc.conn.Close()
+					continue
+				}
+				return pc, true, nil
+			default:
+				goto dialFresh
 			}
-			return pc, true, nil
-		default:
-			var (
-				conn net.Conn
-				err  error
-			)
-			if z.directDial != nil {
-				conn, err = z.dialPurePQDirect(req.Context(), addr)
-			} else {
-				conn, err = z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
-			}
-			if err != nil {
-				return pooledZAPConn{}, false, err
-			}
-			return pooledZAPConn{
-				conn: conn,
-				br:   bufio.NewReaderSize(conn, 16<<10),
-			}, false, nil
 		}
 	}
+dialFresh:
+	var (
+		conn net.Conn
+		err  error
+	)
+	if z.directDial != nil {
+		conn, err = z.dialPurePQDirect(req.Context(), addr)
+	} else {
+		conn, err = z.dialer.DialPurePQContext(req.Context(), "tcp", addr)
+	}
+	if err != nil {
+		return pooledZAPConn{}, false, wrapDialError(err)
+	}
+	return pooledZAPConn{
+		conn: conn,
+		br:   bufio.NewReaderSize(conn, 16<<10),
+	}, false, nil
 }
 
-func (z *ZAPOriginRoundTripper) release(pc pooledZAPConn) {
+func (z *ZAPOriginRoundTripper) release(peer *zapOriginPeer, pc pooledZAPConn) {
 	_ = pc.conn.SetDeadline(time.Time{})
 	pc.returnedAt = time.Now()
 	select {
-	case z.idle <- pc:
+	case peer.idle <- pc:
 	default:
 		_ = pc.conn.Close()
 	}
 }
 
-func isIdempotentMethod(method string) bool {
-	return method == "" || method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+func (z *ZAPOriginRoundTripper) resolvePeerAddr(target *url.URL, req *http.Request) (string, error) {
+	if target == nil {
+		return "", errors.New("dmz/zap: nil target URL")
+	}
+	if IsLegacyZAPScheme(target.Scheme) || (req.URL != nil && IsLegacyZAPScheme(req.URL.Scheme)) {
+		return "", fmt.Errorf("%w: request %q rejected", ErrLegacyZAPSchemeBlocked, target.String())
+	}
+	dialTarget := target.String()
+	svc, ok := ResolveZTTarget(dialTarget)
+	if !ok {
+		return "", fmt.Errorf("%w: zap origin %q rejected", ErrNonZTOriginBlocked, dialTarget)
+	}
+	addr := svc + ".zt"
+	if port := target.Port(); port != "" {
+		addr = net.JoinHostPort(addr, port)
+	} else if z.directDial != nil {
+		addr = net.JoinHostPort(addr, defaultDirectZAPPort)
+	}
+	return addr, nil
 }
 
 // RoundTrip encodes req into a Pure Native Binary PQ ZAP OpRequest (0x82) frame,
 // sends it over a pooled Pure-PQ mTLS 1.3 connection via ZTDialer, and decodes
 // the OpResponse (0x83) and any trailing StreamFrame (0x84) chunks.
+//
+// Zero-blip failover:
+//   - Pure dial/handshake errors (before any frame bytes are written) eject the
+//     failing peer and retry on another healthy peer / fresh circuit on ANY method.
+//   - Post-write transport errors (EOF/reset/circuit drop) or transient
+//     502/503/504 responses eject the peer and retry ONLY on idempotent methods
+//     (GET, HEAD, OPTIONS), never double-submitting POST/PUT/PATCH/DELETE.
 func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
-	if z.targetURL == nil {
-		return nil, errors.New("dmz/zap: nil target URL")
+	if len(z.peers) == 0 {
+		if z.targetURL == nil {
+			return nil, errors.New("dmz/zap: nil target URL")
+		}
+		return nil, errors.New("dmz/zap: no peers configured")
 	}
-	if IsLegacyZAPScheme(z.targetURL.Scheme) || (req.URL != nil && IsLegacyZAPScheme(req.URL.Scheme)) {
-		return nil, fmt.Errorf("%w: request %q rejected", ErrLegacyZAPSchemeBlocked, z.targetURL.String())
-	}
-	dialTarget := z.targetURL.String()
-	svc, ok := ResolveZTTarget(dialTarget)
-	if !ok {
-		return nil, fmt.Errorf("%w: zap origin %q rejected", ErrNonZTOriginBlocked, dialTarget)
+
+	// Validate all peer targets up front so non-ZT / legacy schemes fail closed.
+	addrs := make([]string, len(z.peers))
+	for i, peer := range z.peers {
+		addr, err := z.resolvePeerAddr(peer.targetURL, req)
+		if err != nil {
+			return nil, err
+		}
+		addrs[i] = addr
 	}
 
 	opReq, err := httpRequestToNativeZAP(req, z.maxBody)
@@ -309,45 +383,107 @@ func (z *ZAPOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	frame := EncodeNativeZAPOpRequest(opReq)
 
-	addr := svc + ".zt"
-	if port := z.targetURL.Port(); port != "" {
-		addr = net.JoinHostPort(addr, port)
-	} else if z.directDial != nil {
-		addr = net.JoinHostPort(addr, defaultDirectZAPPort)
+	n := len(z.peers)
+	attempts := DefaultMaxFailoverAttempts
+	if n > 1 {
+		attempts = n
+	}
+	if isProbeDial(req.Context()) {
+		attempts = 1
 	}
 
-	attempts := 1
-	if isIdempotentMethod(req.Method) {
-		attempts = 2
+	var tried []bool
+	if n > 1 {
+		tried = make([]bool, n)
 	}
-	var lastErr error
+
+	var (
+		lastResp *http.Response
+		lastErr  error
+	)
 	for attempt := 0; attempt < attempts; attempt++ {
-		pc, reused, err := z.acquire(req, addr)
-		if err != nil {
+		if err := req.Context().Err(); err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
 			return nil, err
 		}
-		resp, err := z.exchange(req, pc, frame)
-		if err == nil {
-			z.release(pc)
+
+		idx := 0
+		if z.pool != nil {
+			idx = z.pool.Pick(tried)
+		}
+		if tried != nil {
+			tried[idx] = true
+		}
+		peer := z.peers[idx]
+
+		pc, _, dialErr := z.acquire(req, peer, addrs[idx], attempt > 0 && n == 1)
+		if dialErr != nil {
+			if z.pool != nil {
+				z.pool.Eject(idx)
+			}
+			closePeerIdleZAPConns(peer)
+			lastErr = dialErr
+			// Pure dial/handshake error before writing any frame bytes:
+			// safe to retry on ANY method (including POST) on another peer
+			// or fresh ZT circuit while caller ctx is still live.
+			if attempt+1 < attempts && req.Context().Err() == nil && isRetryableTransportErr(req.Context(), dialErr) {
+				continue
+			}
+			return nil, dialErr
+		}
+
+		resp, written, exchErr := z.exchange(req, pc, frame)
+		if exchErr == nil && !isRetryableStatus(resp.StatusCode) {
+			if z.pool != nil {
+				z.pool.MarkHealthy(idx)
+			}
+			z.release(peer, pc)
 			return resp, nil
 		}
+
+		// Close broken/unhealthy connection and eject this peer immediately.
 		_ = pc.conn.Close()
-		lastErr = err
-		if !reused || req.Context().Err() != nil {
-			break
+		if z.pool != nil {
+			z.pool.Eject(idx)
 		}
+		closePeerIdleZAPConns(peer)
+
+		lastResp, lastErr = resp, exchErr
+		if attempt+1 >= attempts || req.Context().Err() != nil {
+			return lastResp, lastErr
+		}
+
+		if exchErr != nil {
+			// Once frame bytes may have been written, ONLY idempotent methods may retry.
+			if written && !isIdempotentMethod(req.Method) {
+				return nil, exchErr
+			}
+			if !isRetryableTransportErr(req.Context(), exchErr) {
+				return nil, exchErr
+			}
+			continue
+		}
+
+		// Transient 502/503/504 response: retry ONLY on idempotent methods.
+		if !isIdempotentMethod(req.Method) {
+			return resp, nil
+		}
+		drainAndClose(resp.Body)
+		lastResp = nil
 	}
-	return nil, lastErr
+	return lastResp, lastErr
 }
 
-func (z *ZAPOriginRoundTripper) exchange(req *http.Request, pc pooledZAPConn, frame []byte) (*http.Response, error) {
+func (z *ZAPOriginRoundTripper) exchange(req *http.Request, pc pooledZAPConn, frame []byte) (*http.Response, bool, error) {
 	if d, ok := req.Context().Deadline(); ok {
 		_ = pc.conn.SetDeadline(d)
 	} else {
 		_ = pc.conn.SetWriteDeadline(time.Now().Add(zapOriginWriteTimeout))
 	}
 	if err := WriteZAPFrame(pc.conn, frame); err != nil {
-		return nil, fmt.Errorf("dmz/zap: write request frame: %w", err)
+		return nil, true, fmt.Errorf("dmz/zap: write request frame: %w", err)
 	}
 
 	if _, hasDeadline := req.Context().Deadline(); !hasDeadline {
@@ -355,12 +491,12 @@ func (z *ZAPOriginRoundTripper) exchange(req *http.Request, pc pooledZAPConn, fr
 	}
 	respFrame, err := ReadZAPFrame(pc.br)
 	if err != nil {
-		return nil, fmt.Errorf("dmz/zap: read response frame: %w", err)
+		return nil, true, fmt.Errorf("dmz/zap: read response frame: %w", err)
 	}
 
 	opResp, err := DecodeNativeZAPOpResponse(respFrame)
 	if err != nil {
-		return nil, fmt.Errorf("dmz/zap: decode op response: %w", err)
+		return nil, true, fmt.Errorf("dmz/zap: decode op response: %w", err)
 	}
 
 	var body []byte
@@ -372,11 +508,11 @@ func (z *ZAPOriginRoundTripper) exchange(req *http.Request, pc pooledZAPConn, fr
 		for {
 			chunkFrame, rerr := ReadZAPFrame(pc.br)
 			if rerr != nil {
-				return nil, fmt.Errorf("dmz/zap: read stream chunk: %w", rerr)
+				return nil, true, fmt.Errorf("dmz/zap: read stream chunk: %w", rerr)
 			}
 			sf, serr := DecodeNativeZAPStreamFrame(chunkFrame)
 			if serr != nil {
-				return nil, fmt.Errorf("dmz/zap: decode stream frame: %w", serr)
+				return nil, true, fmt.Errorf("dmz/zap: decode stream frame: %w", serr)
 			}
 			if len(sf.Data) > 0 {
 				buf.Write(sf.Data)
@@ -390,7 +526,7 @@ func (z *ZAPOriginRoundTripper) exchange(req *http.Request, pc pooledZAPConn, fr
 		body = append([]byte(nil), opResp.Payload...)
 	}
 
-	return nativeZAPResponseToHTTP(opResp, body, req), nil
+	return nativeZAPResponseToHTTP(opResp, body, req), true, nil
 }
 
 // WriteZAPFrame writes a 4-byte big-endian length-prefixed native ZAP frame.

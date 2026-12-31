@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime/trace"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coreos/go-systemd/v22/daemon"
@@ -384,7 +385,17 @@ func StartServer(
 	ctx, cancel := context.WithCancel(c.Context)
 	defer cancel()
 
-	go waitForSignal(graceShutdownC, log)
+	var (
+		draining atomic.Bool
+		readyPtr atomic.Pointer[metrics.ReadyServer]
+	)
+	onDrainStart := func() {
+		draining.Store(true)
+		if rs := readyPtr.Load(); rs != nil {
+			rs.SetDraining(true)
+		}
+	}
+	go waitForSignalWithDrain(graceShutdownC, DrainDelayFromEnv(), onDrainStart, log)
 
 	connectedSignal := signal.New(make(chan struct{}))
 	go notifySystemd(connectedSignal)
@@ -484,6 +495,10 @@ func StartServer(
 		}
 
 		readinessServer := metrics.NewReadyServer(connectorID, tracker, ingress.FabricHealthy, orchestrator.GetOriginProxy)
+		readyPtr.Store(readinessServer)
+		if draining.Load() {
+			readinessServer.SetDraining(true)
+		}
 		cliFlags := nonSecretCliFlags(log, c, nonSecretFlagsList)
 		diagnosticHandler := diagnostic.NewDiagnosticHandler(
 			log,

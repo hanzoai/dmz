@@ -17,10 +17,31 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudflare/cloudflared/ingress"
 )
+
+// DefaultDrainDelay is the default duration DMZ holds active/in-flight traffic
+// after flipping /ready to 503 on SIGTERM/SIGINT before calling Server.Shutdown.
+const DefaultDrainDelay = 15 * time.Second
+
+// DrainDelayFromEnv parses DMZ_DRAIN_DELAY (default 15s; "0" disables delay).
+func DrainDelayFromEnv() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("DMZ_DRAIN_DELAY"))
+	if raw == "" {
+		return DefaultDrainDelay
+	}
+	if raw == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return DefaultDrainDelay
+	}
+	return d
+}
 
 // Config configures a DMZ transport or cloud/VPC preset. Origin dialing is
 // unconditionally Pure-PQ hanzozt (zt:// / zap*:// / *.zt) with zero escape hatch.
@@ -47,6 +68,9 @@ type Config struct {
 
 	// Optional custom Listener override (for custom VPC transports or unit tests).
 	Listener Listener
+
+	// Optional DrainDelay override (when nil, DrainDelayFromEnv() is used; default 15s).
+	DrainDelay *time.Duration
 }
 
 // Names returns all built-in DMZ drivers and cloud/VPC presets in sorted order.
@@ -74,8 +98,17 @@ func NewOriginProxy(originURL string, pqTLS *tls.Config) (http.Handler, error) {
 }
 
 // Serve runs the single generic DMZ pipeline:
-// Listener (+ optional TLS 1.3) -> Health probe -> Composable Gate -> Pure-PQ ZT Origin.
+// Listener (+ optional TLS 1.3) -> Health/Ready probes -> Composable Gate -> Pure-PQ ZT Origin.
+// On ctx cancellation (SIGTERM/SIGINT), /ready immediately flips to 503 while
+// active/in-flight requests continue for DrainDelayFromEnv() (default 15s)
+// before calling Server.Shutdown.
 func Serve(ctx context.Context, name string, ln Listener, gate Gate, origin http.Handler, tlsCfg *tls.Config, healthPath string) error {
+	return ServeWithDrain(ctx, name, ln, gate, origin, tlsCfg, healthPath, DrainDelayFromEnv())
+}
+
+// ServeWithDrain runs the generic DMZ pipeline with an explicit drain delay
+// between flipping /ready to 503 on shutdown and calling Server.Shutdown.
+func ServeWithDrain(ctx context.Context, name string, ln Listener, gate Gate, origin http.Handler, tlsCfg *tls.Config, healthPath string, drainDelay time.Duration) error {
 	if ln == nil {
 		return fmt.Errorf("dmz/%s: nil listener", name)
 	}
@@ -93,9 +126,29 @@ func Serve(ctx context.Context, name string, ln Listener, gate Gate, origin http
 		hp = "/healthz"
 	}
 	healthBody := []byte(fmt.Sprintf(`{"ok":true,"driver":%q}`, name))
+	readyOKBody := []byte(fmt.Sprintf(`{"ready":true,"draining":false,"driver":%q}`, name))
+	readyDrainingBody := []byte(fmt.Sprintf(`{"ready":false,"draining":true,"driver":%q}`, name))
+
+	var draining atomic.Bool
 
 	gated := ApplyGate(gate, origin)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ready" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "application/json")
+			if draining.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(readyDrainingBody)
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(readyOKBody)
+			}
+			return
+		}
 		if r.URL.Path == hp && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -145,7 +198,20 @@ func Serve(ctx context.Context, name string, ln Listener, gate Gate, origin http
 	}()
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Step 1: immediately flip /ready to 503 so LB/CDN removes this node.
+		draining.Store(true)
+		// Step 2: continue serving active/in-flight traffic for drainDelay.
+		if drainDelay > 0 {
+			timer := time.NewTimer(drainDelay)
+			select {
+			case <-timer.C:
+			case err := <-errCh:
+				timer.Stop()
+				return err
+			}
+		}
+		// Step 3: gracefully drain remaining active handlers and close listener.
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		return <-errCh
@@ -210,7 +276,11 @@ func Run(ctx context.Context, cfg Config) error {
 			hp = preset.HealthPath
 		}
 		gate := preset.Gate(secret, cfg.SecretHeader, cfg.RequireJWT, cfg.ExtraGates...)
-		return Serve(ctx, preset.Name, ln, gate, origin, tlsCfg, hp)
+		drainDelay := DrainDelayFromEnv()
+		if cfg.DrainDelay != nil {
+			drainDelay = *cfg.DrainDelay
+		}
+		return ServeWithDrain(ctx, preset.Name, ln, gate, origin, tlsCfg, hp, drainDelay)
 	}
 
 	switch name {

@@ -197,6 +197,7 @@ func TestUnconditionalFailClosedAcrossAllOrigins(t *testing.T) {
 }
 
 func TestAllCloudPresetsAndTunnelsComposeOntoServeAndZTFabric(t *testing.T) {
+	t.Setenv("DMZ_DRAIN_DELAY", "0")
 	var mu sync.Mutex
 	var dialed []string
 	var hits int
@@ -365,6 +366,7 @@ func TestAllCloudPresetsAndTunnelsComposeOntoServeAndZTFabric(t *testing.T) {
 }
 
 func TestCloudPresetsPurePQZAPEndToEnd(t *testing.T) {
+	t.Setenv("DMZ_DRAIN_DELAY", "0")
 	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	require.NoError(t, err)
 	caTmpl := &x509.Certificate{

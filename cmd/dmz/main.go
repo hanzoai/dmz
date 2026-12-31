@@ -118,6 +118,11 @@ func runDMZCommand(args []string) error {
 	}
 	cfg.CloudflareArgs = fs.Args()
 
+	if strings.EqualFold(strings.TrimSpace(cfg.Driver), "cloudflare") {
+		// Let tunnel.waitForSignalWithDrain own SIGTERM/SIGINT so /ready flips
+		// to 503 immediately and holds DMZ_DRAIN_DELAY before unregistering.
+		return drivers.Run(context.Background(), cfg)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return drivers.Run(ctx, cfg)

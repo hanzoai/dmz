@@ -25,10 +25,11 @@ type ingressTransport struct {
 }
 
 type ingressPool struct {
-	mu      sync.Mutex
-	current *http.Transport
-	expires time.Time
-	age     time.Duration
+	mu           sync.Mutex
+	current      *http.Transport
+	expires      time.Time
+	age          time.Duration
+	disableRetry bool
 }
 
 func withIngressDrain(origin *url.URL, tr *http.Transport) http.RoundTripper {
@@ -45,6 +46,7 @@ func withIngressDrain(origin *url.URL, tr *http.Transport) http.RoundTripper {
 	if tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout > age {
 		tr.IdleConnTimeout = age
 	}
+	wrapTransportDialers(tr)
 	return &ingressTransport{ingressPool: ingressPool{current: tr, age: age}}
 }
 
@@ -63,7 +65,7 @@ func (t *ingressTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.status.RoundTrip(req)
 }
 
-func (t *ingressPool) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *ingressPool) transport() *http.Transport {
 	t.mu.Lock()
 	now := time.Now()
 	if t.expires.IsZero() {
@@ -77,9 +79,90 @@ func (t *ingressPool) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	tr := t.current
 	t.mu.Unlock()
-	// Let net/http expire each retired socket on its bounded idle timer.
-	// A synchronous CloseIdleConnections here can stall the next request
-	// behind a sequence of ZT close notifications (up to 5s apiece).
-	// One dispatch. Never reissue a request on a new pool after an error.
-	return tr.RoundTrip(req)
+	return tr
+}
+
+// evictAndRotate immediately replaces a transport pool that hit a dead edge
+// backend or broken ZT circuit so the retry (and concurrent callers) dial a
+// fresh circuit without synchronously closing in-flight streams.
+func (t *ingressPool) evictAndRotate(failed *http.Transport) {
+	t.mu.Lock()
+	if t.current == failed {
+		t.current = failed.Clone()
+		t.expires = time.Now().Add(t.age)
+	}
+	t.mu.Unlock()
+}
+
+func (t *ingressPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.disableRetry {
+		return t.transport().RoundTrip(req)
+	}
+	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+
+	tracker := newDeferredCloseBody(req.Body)
+	attemptReq := req
+	if tracker != nil {
+		attemptReq = req.Clone(req.Context())
+		attemptReq.Host = req.Host
+		attemptReq.Body = tracker
+	}
+
+	var lastResp *http.Response
+	var lastErr error
+
+	for attempt := 0; attempt < DefaultMaxFailoverAttempts; attempt++ {
+		tr := t.transport()
+		resp, err := tr.RoundTrip(attemptReq)
+		if err == nil && !isRetryableStatus(resp.StatusCode) {
+			tracker.release()
+			return resp, nil
+		}
+
+		// Immediately rotate off the broken circuit/pool so retries and
+		// subsequent requests land on a healthy edge backend.
+		t.evictAndRotate(tr)
+
+		statusCode := 0
+		if resp != nil {
+			statusCode = resp.StatusCode
+		}
+		lastResp, lastErr = resp, err
+
+		if attempt+1 >= DefaultMaxFailoverAttempts || !canRetryAfterFailure(req, tracker, err, statusCode) {
+			if err != nil {
+				tracker.forceClose()
+			} else {
+				tracker.release()
+			}
+			return lastResp, lastErr
+		}
+
+		if resp != nil {
+			// Close without draining so http.Transport discards the failing
+			// backend's keep-alive circuit instead of recycling it.
+			_ = resp.Body.Close()
+			lastResp = nil
+		}
+
+		nextReq, nextTracker, ok := prepareRetryRequest(req, tracker)
+		if !ok {
+			tracker.forceClose()
+			return nil, lastErr
+		}
+		attemptReq = nextReq
+		tracker = nextTracker
+	}
+
+	if lastErr != nil {
+		tracker.forceClose()
+	} else {
+		tracker.release()
+	}
+	return lastResp, lastErr
 }

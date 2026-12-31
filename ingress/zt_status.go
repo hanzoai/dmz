@@ -46,7 +46,7 @@ type statusTransport struct {
 
 func newStatusTransport(tr *http.Transport, age time.Duration) *statusTransport {
 	t := &statusTransport{
-		pool:    ingressPool{current: tr, age: age},
+		pool:    ingressPool{current: tr, age: age, disableRetry: true},
 		pending: make(chan struct{}, statusPending),
 		dials:   make(chan struct{}, statusConnections),
 	}

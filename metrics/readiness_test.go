@@ -142,3 +142,39 @@ func TestReadinessFailsWhenFabricUnhealthy(t *testing.T) {
 	rs.ServeHTTP(rec, nil)
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
+
+func TestReadinessFlips503ImmediatelyWhenDraining(t *testing.T) {
+	nopLogger := zerolog.Nop()
+	tracker := tunnelstate.NewConnTracker(&nopLogger)
+	rs := metrics.NewReadyServer(uuid.Nil, tracker, func() (bool, string) {
+		return true, ""
+	}, nil)
+
+	tracker.OnTunnelEvent(connection.Event{
+		Index:     1,
+		EventType: connection.Connected,
+	})
+
+	rec := httptest.NewRecorder()
+	rs.ServeHTTP(rec, nil)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, rs.IsDraining())
+
+	// Flipping draining immediately returns 503 even while tunnel connections are active.
+	rs.SetDraining(true)
+	assert.True(t, rs.IsDraining())
+
+	rec = httptest.NewRecorder()
+	rs.ServeHTTP(rec, nil)
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	var resp struct {
+		Status           int  `json:"status"`
+		ReadyConnections uint `json:"readyConnections"`
+		Draining         bool `json:"draining"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Status)
+	assert.EqualValues(t, 1, resp.ReadyConnections)
+	assert.True(t, resp.Draining)
+}

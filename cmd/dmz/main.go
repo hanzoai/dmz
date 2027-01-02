@@ -33,7 +33,7 @@ import (
 )
 
 var (
-	Version   = "2026.12.10"
+	Version   = "2027.1.2"
 	BuildTime = "unknown"
 	BuildType = "hanzo-dmz"
 )

@@ -20,7 +20,7 @@ require (
 	github.com/google/gopacket v1.1.19
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
-	github.com/hanzozt/sdk-golang v1.6.7-0.20261229143855-eae31bc8f3a8
+	github.com/hanzozt/sdk-golang v1.6.8
 	github.com/json-iterator/go v1.1.12
 	github.com/mattn/go-colorable v0.1.14
 	github.com/mitchellh/go-homedir v1.1.0

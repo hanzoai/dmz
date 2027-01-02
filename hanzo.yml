@@ -1,5 +1,5 @@
 # Canonical CI config for hanzoai/dmz.
-version: 2026.12.10
+version: 2027.1.2
 images:
   - name: dmz
     context: .

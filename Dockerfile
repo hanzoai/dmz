@@ -1,13 +1,11 @@
 # Hanzo DMZ — hardened public DMZ plane speaking Pure-PQ hanzozt (zt:// / zap+pq://)
 # into hanzo-edge / hanzo-ingress with pluggable edge drivers (cloudflare, direct,
 # ngrok, tailscale) and fail-closed --zt-only lockdown.
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
-FROM golang:1.27.5 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=2026.12.10
+ARG VERSION=2027.1.2
 ARG BUILD_TIME=unknown
 
 ENV GO111MODULE=on \
